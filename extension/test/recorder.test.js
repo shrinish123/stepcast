@@ -958,6 +958,8 @@ test('the replay events a page had not sent come back with the disarm, before th
   await recorder.start(tab());
   fake.chrome.scripting.executeScript = async (injection) => {
     fake.scripts.push(injection);
+    // No field of the page's carries the end screenshot's covering mark.
+    if (injection.func?.name === 'checkUncovered') return [{ frameId: 0, result: { foreign: 0, changed: 0 } }];
     return injection.func ? [{ frameId: 2, result: batch(9) }, { frameId: 0, result: batch(4) }] : [];
   };
   await recorder.stopAll();
@@ -1010,6 +1012,9 @@ function fakeVideo() {
     },
     async debuggerLost(id, reason) {
       video.calls.push(['debugger-lost', id, reason]);
+    },
+    async debuggerBack(id) {
+      video.calls.push(['debugger-back', id]);
     },
     onScreencastFrame(id, params) {
       video.calls.push(['frame', id, params.sessionId]);
@@ -3032,7 +3037,7 @@ test('a page change is a step of its own, sent with its screenshot once the page
   assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/projects/123?tab=runs', 'open']]);
   const step = host.sent.find((m) => m.type === 'step');
   assert.equal(step.t, t);
-  assert.deepEqual(step.element, { tag: '', role: '', name: '', testid: '', id: '', inputType: '', placeholder: '' });
+  assert.deepEqual(step.element, { tag: '', role: '', name: '', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
   assert.deepEqual(stepShots(host)[0].wait, { step: t, ms: NETWORK_QUIET_MS, outcome: 'settled' });
   assert.equal(stepShots(host)[0].label, 'after navigate');
   await recorder.stopAll();
@@ -4136,6 +4141,72 @@ test("a worker running already when followed has its console from its copies: it
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'from its copy', timestamp: Date.now(), workerId: 'T-W1' } });
   assert.deepEqual(host.sent.filter((m) => m.method === 'Log.entryAdded').map((m) => m.params.entry.text), ['from its copy']);
   await recorder.stopAll();
+});
+
+test('a screenshot\'s classify request goes to the host with the tab\'s session, and its answer comes back by request', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const asked = recorder.classify(7, ['blue mug', 'password=hunter2sunshine']);
+  const request = host.sent.find((m) => m.type === 'classify');
+  assert.deepEqual(request.values, ['blue mug', 'password=hunter2sunshine']);
+  assert.equal(request.session, host.sent[0].session);
+  recorder.onClassified({ request: request.request, masked: [false, true] });
+  assert.deepEqual(await asked, [false, true]);
+  // An answer of another length, and a tab not recorded, cover everything.
+  const short = recorder.classify(7, ['a', 'b']);
+  recorder.onClassified({ request: host.sent.filter((m) => m.type === 'classify').at(-1).request, masked: [false] });
+  assert.equal(await short, null);
+  assert.equal(await recorder.classify(99, ['a']), null);
+  // An answer for no request is ignored.
+  recorder.onClassified({ request: 12345, masked: [] });
+});
+
+test('a step\'s screenshot not yet taken when a later step comes is stale; others never are', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = [...recorder.sessions.values()][0];
+  const stale = [];
+  recorder.mask.around = async (tabId, take, options) => {
+    stale.push(options.stale);
+    return take();
+  };
+  const step = (kind) => recorder.onStep(7, { kind, element: { tag: 'button' }, url: 'https://app.test/', t: Date.now() });
+  await recorder.screenshot(session, 'after click');
+  assert.equal(stale[0](), false);
+  // The next step comes, a moment later.
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  step('click');
+  assert.equal(stale[0](), true, 'the first click\'s, once the second came');
+  await recorder.screenshot(session, 'note');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  step('click');
+  assert.equal(stale.at(-1)(), false, 'a note\'s screenshot is no step\'s');
+});
+
+test('typing, then a click on submit and its submit, or Tab and Enter, keep the typing\'s screenshot while it is taken', async () => {
+  for (const sequence of [['input', 'click', 'submit'], ['input', 'input', 'click', 'submit']]) {
+    const host = fakeHost();
+    const recorder = new Recorder(host);
+    await recorder.start(tab());
+    const gate = [];
+    const stale = [];
+    recorder.mask.around = async (tabId, take, options) => {
+      stale.push(options.stale);
+      // The capture is still in flight while the rest of the action comes.
+      await new Promise((resolve) => gate.push(resolve));
+      return take();
+    };
+    for (const kind of sequence) {
+      recorder.onStep(7, { kind, element: { tag: kind === 'click' ? 'button' : 'input' }, url: 'https://app.test/', t: Date.now(), value: kind === 'input' ? 'mug' : undefined });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(stale.length >= 1, sequence.join(' '));
+    assert.deepEqual(stale.map((overtaken) => overtaken()), stale.map(() => false), sequence.join(' '));
+    for (const resolve of gate) resolve();
+    recorder.stopAll?.().catch?.(() => {});
+  }
 });
 
 // Chrome's copies of a worker's console in its page's Log, matched with its own lines (#110).

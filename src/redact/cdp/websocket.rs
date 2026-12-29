@@ -21,7 +21,10 @@
 
 use super::super::rules::{self, KeyContext};
 use super::super::{MASK, Redactor, repair, text};
-use super::{MAX_CUT_RUN, cut_value_start, object, response_fields, url_field};
+use super::{
+    MAX_CUT_RUN, cut_member_name, cut_value_start, mask_html_fields, mask_html_in_strings,
+    mask_values_of_cut_pairs, may_hold_html_fields, object, response_fields, url_field,
+};
 use serde_json::{Map, Value};
 use std::ops::Range;
 
@@ -60,6 +63,7 @@ pub(super) fn apply_rules(
         "Network.webSocketWillSendHandshakeRequest" => {
             if let Some(request) = object(params, "request") {
                 if let Some(headers) = request.get_mut("headers") {
+                    subprotocols(r, headers);
                     r.redact_headers(headers);
                 }
                 request.remove("headersText");
@@ -68,6 +72,11 @@ pub(super) fn apply_rules(
         }
         "Network.webSocketHandshakeResponseReceived" => {
             if let Some(response) = object(params, "response") {
+                for key in ["headers", "requestHeaders"] {
+                    if let Some(headers) = response.get_mut(key) {
+                        subprotocols(r, headers);
+                    }
+                }
                 response_fields(r, response);
             }
             &["/response/url", "/response/headers", "/response/requestHeaders"]
@@ -85,6 +94,61 @@ pub(super) fn apply_rules(
     })
 }
 
+/// Credentials sent as WebSocket subprotocols (`Sec-WebSocket-Protocol`),
+/// where a browser cannot set an `Authorization` header: AWS AppSync's
+/// `header-<base64url JSON>`, which holds the `Authorization` or `x-api-key`
+/// of the API, is masked after its prefix when its JSON holds anything the
+/// rules mask (or is not JSON at all), so `header-[redacted]` is left.
+/// Kubernetes' `base64url.bearer.authorization.k8s.io.<token>`, and tokens
+/// of other shapes, are found by the header's text rules after this.
+fn subprotocols(r: &mut Redactor, headers: &mut Value) {
+    let Value::Object(map) = headers else { return };
+    for (name, value) in map.iter_mut() {
+        if !name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            continue;
+        }
+        let Value::String(list) = value else { continue };
+        if !list.contains("header-") {
+            continue;
+        }
+        let masked: Vec<String> = list
+            .split(',')
+            .map(|protocol| {
+                let lead = &protocol[..protocol.len() - protocol.trim_start().len()];
+                let token = protocol.trim();
+                match token.strip_prefix("header-") {
+                    Some(encoded) if !encoded.is_empty() && !super::super::is_masked(encoded) => {
+                        format!("{lead}header-{}", appsync_header(r, encoded))
+                    }
+                    _ => protocol.to_string(),
+                }
+            })
+            .collect();
+        *list = masked.join(",");
+    }
+}
+
+/// The base64url JSON of an AppSync `header-` subprotocol, masked when it
+/// holds a secret or cannot be read.
+fn appsync_header(r: &mut Redactor, encoded: &str) -> String {
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.trim_end_matches('='))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let Some(mut value) = decoded else {
+        return r.mask(encoded);
+    };
+    let before = r.count;
+    r.redact_value(&mut value);
+    if r.count == before {
+        encoded.to_string()
+    } else {
+        r.mask_only(encoded)
+    }
+}
+
 /// A frame's payload: text redacted ([`text_payload`]), bytes dropped.
 fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
     let text = frame.get("opcode").and_then(Value::as_u64) == Some(1);
@@ -99,7 +163,8 @@ fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
         return;
     }
     let mut cut = frame.get("stepcastCut").and_then(Value::as_bool) == Some(true);
-    if payload.encode_utf16().nth(MAX_PAYLOAD).is_some() {
+    // A byte is at most one UTF-16 unit: only a longer text needs counting.
+    if payload.len() > MAX_PAYLOAD && payload.encode_utf16().nth(MAX_PAYLOAD).is_some() {
         let end = payload
             .char_indices()
             .scan(0, |units, (at, c)| {
@@ -118,25 +183,37 @@ fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
 }
 
 /// A text frame's payload redacted, at least as a request body of the same
-/// text is (see the module's comment).
+/// text is (see the module's comment). What it masks is remembered apart
+/// from what the rest of the session made remembered
+/// ([`Redactor::from_frame`]).
 pub(super) fn text_payload(r: &mut Redactor, payload: &str, cut: bool) -> String {
+    r.from_frame(|r| read_payload(r, payload, cut))
+}
+
+/// Where a payload sent in part was cut in JSON: how many containers it
+/// left open, and the start of the member name it came in, for the rule on
+/// cut name and value pairs ([`mask_values_of_cut_pairs`]).
+type Cut = Option<(usize, String)>;
+
+fn read_payload(r: &mut Redactor, payload: &str, cut: bool) -> String {
     let before = r.count;
     let (prefix, rest) = socket_io(payload).unwrap_or(("", payload));
     let mut rest = rest.to_string();
-    if cut {
-        cut_tail(r, &mut rest);
-    }
+    let cut = cut.then(|| {
+        let name = cut_member_name(&rest);
+        (cut_tail(r, &mut rest), name)
+    });
     if prefix.is_empty() && !is_stomp(&rest) {
-        return r.redact_body(&rest, None);
+        return message_body(r, &rest, cut);
     }
     let whole = format!("{prefix}{rest}");
     // Read as a request's body first, before the shape's reading has
     // remembered anything, so it reads as a request's body would.
-    let base = r.redact_body(&whole, None);
+    let base = r.body_redacted(&whole, None);
     let extra = if prefix.is_empty() {
         stomp(r, &rest)
     } else {
-        body_ranges(r, &rest, Some("application/json"))
+        body_ranges(r, &rest, Some("application/json"), cut)
             .into_iter()
             .map(|range| range.start + prefix.len()..range.end + prefix.len())
             .collect()
@@ -144,10 +221,43 @@ pub(super) fn text_payload(r: &mut Redactor, payload: &str, cut: bool) -> String
     no_weaker(r, before, &whole, &base, extra)
 }
 
+/// A message that is not of a shape read on its own: as a request body of
+/// the same text, with what a response body gets on top (the HTML form
+/// fields and meta tags in it, `_csrf_token`, `authenticity_token`, and the
+/// name and value pairs a cut came in).
+fn message_body(r: &mut Redactor, body: &str, cut: Cut) -> String {
+    let trimmed = body.trim();
+    if trimmed.starts_with(['{', '['])
+        && let Ok(mut value) = serde_json::from_str::<Value>(trimmed)
+    {
+        let before = r.count;
+        if may_hold_html_fields(body) {
+            mask_html_in_strings(r, &mut value);
+        }
+        r.redact_value(&mut value);
+        if let Some((open, name)) = &cut {
+            r.adding(|r| mask_values_of_cut_pairs(r, &mut value, *open, name));
+        }
+        if r.aws_event {
+            r.mask_aws_secrets(&mut value);
+        }
+        // Nothing masked: the message as it came, formatting and all.
+        return if r.count == before {
+            body.to_string()
+        } else {
+            value.to_string()
+        };
+    }
+    let mut text = body.to_string();
+    mask_html_fields(r, "", &mut text);
+    r.body_redacted(&text, None)
+}
+
 /// The value a payload was cut in goes, as a response body's does: dropped
 /// when short, masked when a long run (a token of several KiB). A JSON
-/// payload is then closed where its last whole value ended.
-fn cut_tail(r: &mut Redactor, body: &mut String) {
+/// payload is then closed where its last whole value ended. Returns how
+/// many containers that left open.
+fn cut_tail(r: &mut Redactor, body: &mut String) -> usize {
     let start = cut_value_start(body);
     if body.len() - start <= MAX_CUT_RUN {
         body.truncate(start);
@@ -157,10 +267,12 @@ fn cut_tail(r: &mut Redactor, body: &mut String) {
         body.push_str(&masked);
     }
     if body.trim_start().starts_with(['{', '['])
-        && let Some(closed) = repair::close_json(body)
+        && let Some((closed, open)) = repair::close_json(body)
     {
         *body = closed;
+        return open;
     }
+    0
 }
 
 /// A Socket.IO (or Engine.IO) packet's head and its JSON: `42` (a message
@@ -294,20 +406,33 @@ fn masks_in(text: &str, out: &str) -> Vec<Range<usize>> {
 /// the text again ([`json_changes`]); another body's reading is lined up
 /// with it, or adds nothing when it cannot be (the whole text's reading
 /// still applies, see [`no_weaker`]).
-fn body_ranges(r: &mut Redactor, body: &str, content_type: Option<&str>) -> Vec<Range<usize>> {
+fn body_ranges(r: &mut Redactor, body: &str, content_type: Option<&str>, cut: Cut) -> Vec<Range<usize>> {
     let lead = body.len() - body.trim_start().len();
     let trimmed = body.trim();
     if trimmed.starts_with(['{', '['])
-        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        && let Ok(mut redacted) = serde_json::from_str::<Value>(trimmed)
     {
-        let mut redacted = value.clone();
+        let before = r.count;
+        if may_hold_html_fields(trimmed) {
+            mask_html_in_strings(r, &mut redacted);
+        }
         r.redact_value(&mut redacted);
-        return json_changes(trimmed, &value, &redacted)
+        if let Some((open, name)) = &cut {
+            r.adding(|r| mask_values_of_cut_pairs(r, &mut redacted, *open, name));
+        }
+        // Nothing masked, nothing to find (the common case): parsed once.
+        if r.count == before {
+            return Vec::new();
+        }
+        let Ok(original) = serde_json::from_str::<Value>(trimmed) else {
+            return Vec::new();
+        };
+        return json_changes(trimmed, &original, &redacted)
             .into_iter()
             .map(|range| range.start + lead..range.end + lead)
             .collect();
     }
-    let out = r.redact_body(body, content_type);
+    let out = r.body_redacted(body, content_type);
     if out == body {
         return Vec::new();
     }
@@ -433,6 +558,9 @@ fn no_weaker(
     base: &str,
     extra: Vec<Range<usize>>,
 ) -> String {
+    if extra.is_empty() {
+        return base.to_string();
+    }
     let out = text::with_masks(original, base, extra).unwrap_or_else(|| base.to_string());
     // Each mask once, not once a reading.
     r.count = before
@@ -755,6 +883,88 @@ mod tests {
             json!({"type": "log", "args": [{"type": "string", "value": "got Q8zr4LmN2pXv7TkW9sYbHcJ back"}]});
         let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut later);
         assert!(!later.to_string().contains("Q8zr4LmN2pXv7TkW9sYbHcJ"), "{later}");
+    }
+
+    #[test]
+    fn a_flood_of_tokens_in_messages_never_pushes_out_what_the_session_remembered() {
+        let mut r = Redactor::new();
+        let mut login = json!({"requestId": "1", "request": {"url": "https://x.test/login", "method": "POST",
+            "headers": {"Content-Type": "application/json"},
+            "postData": "{\"user\":\"sam\",\"password\":\"Tr0ub4dor&3xyz\"}"}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut login);
+        // Far more new tokens than the memory holds (1,024 values).
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in 0..3000 {
+            let token: String = (0..24)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"[(seed % 57) as usize] as char
+                })
+                .collect();
+            let out = sent(
+                &mut r,
+                &format!("{{\"type\":\"tick\",\"seq\":{i},\"token\":\"{token}\"}}"),
+            );
+            assert!(!out.contains(&token), "{out}");
+        }
+        let mut console =
+            json!({"type": "log", "args": [{"type": "string", "value": "retrying with Tr0ub4dor&3xyz"}]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut console);
+        assert!(!console.to_string().contains("Tr0ub4dor&3xyz"), "{console}");
+        // A token a message gave is still masked elsewhere while it is among the newest.
+        let mut later =
+            json!({"type": "log", "args": [{"type": "string", "value": "token Q8zr4LmN2pXv7TkW9sYbHcJ"}]});
+        let _ = sent(&mut r, r#"{"type":"auth","token":"Q8zr4LmN2pXv7TkW9sYbHcJ"}"#);
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut later);
+        assert!(!later.to_string().contains("Q8zr4LmN2pXv7TkW9sYbHcJ"), "{later}");
+    }
+
+    #[test]
+    fn html_fields_in_messages_are_masked_as_in_response_bodies() {
+        for payload in [
+            r#"{"html":"<form><input type=\"hidden\" name=\"authenticity_token\" value=\"Q8zr4LmN2pXv7TkW9sYbHcJ\"></form>"}"#,
+            r#"<meta name="csrf-token" content="Q8zr4LmN2pXv7TkW9sYbHcJ"><input name="_csrf_token" value="Q8zr4LmN2pXv7TkW9sYbHcJ">"#,
+        ] {
+            let mut r = Redactor::new();
+            let p = frame(&mut r, "Network.webSocketFrameReceived", 1, payload);
+            let out = p["response"]["payloadData"].as_str().unwrap();
+            assert!(!out.contains("Q8zr4LmN2pXv7TkW9sYbHcJ"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_name_and_value_pair_a_cut_came_in_is_masked_as_in_response_bodies() {
+        let mut r = Redactor::new();
+        let mut p = json!({"requestId": "1", "response": {"opcode": 1, "stepcastCut": true,
+            "payloadData": r#"{"fields":[{"value":"Zz9Yy8Xx7Ww6Vv5Uu4","na"#}});
+        let _ = r.redact_cdp_event("Network.webSocketFrameReceived", &mut p);
+        let out = p["response"]["payloadData"].as_str().unwrap();
+        assert!(!out.contains("Zz9Yy8Xx7Ww6Vv5Uu4"), "{out}");
+    }
+
+    #[test]
+    fn credentials_sent_as_subprotocols_are_masked() {
+        let mut r = Redactor::new();
+        let protocols = "graphql-ws, header-eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9, header-eyJob3N0IjogInguZXhhbXBsZS5jb20ifQ, base64url.bearer.authorization.k8s.io.ZXlKaGJHY2lPaUpTVXpJMU5pSjk";
+        let mut p = json!({"requestId": "1", "request": {"headers": {"Sec-WebSocket-Protocol": protocols}}});
+        let _ = r.redact_cdp_event("Network.webSocketWillSendHandshakeRequest", &mut p);
+        let out = p["request"]["headers"]["Sec-WebSocket-Protocol"]
+            .as_str()
+            .unwrap();
+        assert!(
+            out.starts_with(&format!(
+                "graphql-ws, header-{MASK}, header-eyJob3N0IjogInguZXhhbXBsZS5jb20ifQ, "
+            )),
+            "{out}"
+        );
+        assert!(!out.contains("ZXlKaGJHY2lPaUpTVXpJMU5pSjk"), "{out}");
+        let mut response = json!({"requestId": "1", "response": {"status": 101,
+            "headers": {"Sec-WebSocket-Protocol": format!("header-eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9")},
+            "requestHeaders": {"sec-websocket-protocol": format!("graphql-ws,header-eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9")}}});
+        let _ = r.redact_cdp_event("Network.webSocketHandshakeResponseReceived", &mut response);
+        assert!(!response.to_string().contains("eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9"), "{response}");
     }
 
     #[test]

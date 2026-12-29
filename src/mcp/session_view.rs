@@ -597,6 +597,7 @@ fn element_json(element: &Element) -> Value {
         ("role", &element.role),
         ("name", &element.name),
         ("testid", &element.testid),
+        ("testid_attr", &element.testid_attr),
         ("id", &element.id),
         ("tag", &element.tag),
         ("placeholder", &element.placeholder),
@@ -618,6 +619,13 @@ pub fn suggest_locator(element: &Element) -> Option<String> {
     // JSON string syntax is valid JavaScript string syntax.
     let quote = |text: &str| serde_json::to_string(text.trim()).expect("strings serialize");
     if usable(&element.testid) {
+        // getByTestId reads data-testid; a page that used data-test is found by its attribute.
+        if element.testid_attr == "data-test" {
+            return Some(format!(
+                "page.locator({})",
+                quote(&report::view::css_attribute("data-test", element.testid.trim()))
+            ));
+        }
         return Some(format!("page.getByTestId({})", quote(&element.testid)));
     }
     let role_ok = !element.role.is_empty() && element.role.chars().all(|c| c.is_ascii_lowercase());
@@ -1405,6 +1413,16 @@ pub(crate) mod tests {
         );
         assert_eq!(suggest_locator(&el("textbox", MASK, MASK, "")), None);
         assert_eq!(suggest_locator(&Element::default()), None);
+        // getByTestId reads data-testid: a page that used data-test is found by its attribute.
+        let data_test = Element {
+            testid: "pay now".into(),
+            testid_attr: "data-test".into(),
+            ..Element::default()
+        };
+        assert_eq!(
+            suggest_locator(&data_test).as_deref(),
+            Some(r#"page.locator("[data-test=\"pay now\"]")"#)
+        );
     }
 
     #[test]

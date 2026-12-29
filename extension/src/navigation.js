@@ -92,6 +92,17 @@ export const SOURCES = Object.freeze(['typed', 'link', 'form', 'bookmark', 'redi
 
 /** Sources of a document no click, input or submit in the page made. */
 const NOT_CAUSED = new Set(['typed', 'bookmark', 'reload', 'back-forward']);
+/**
+ * Of those, the ones a page's script can make too, when a click runs
+ * history.back() or location.reload(): within RECENT_MS of a click or a
+ * submit, they are its result, as they were before sources were known.
+ * Known limit: the browser's Back or Reload pressed within that second of a
+ * click in the page is folded into the click.
+ */
+const SCRIPTABLE = new Set(['reload', 'back-forward']);
+
+/** The source a document's own report gives, when no commit says. */
+const HOW_SOURCES = Object.freeze({ back_forward: 'back-forward', reload: 'reload' });
 
 /** Top-frame commits kept to match reports with: plenty for a redirect chain. */
 export const MAX_COMMITS = 20;
@@ -290,8 +301,10 @@ export class Navigations {
     const previous = this.url;
     this.url = url;
     const navigation = this.navigation(report, key);
-    // Only a new document has a commit to say how it came.
-    const source = report.document === true ? this.sourceOf(url, t) : null;
+    // Only a new document has a commit to say how it came. One back from
+    // the back/forward cache may have none Chrome tells of in time (or at
+    // all): its own report says it came back or forward, or was reloaded.
+    const source = report.document === true ? (this.sourceOf(url, t) ?? HOW_SOURCES[report.how] ?? null) : null;
     const redirect = report.how === 'replace';
     // A change of the #hash alone, and whether the #hash had been still long enough.
     const hashOnly =
@@ -311,7 +324,10 @@ export class Navigations {
     // page does by itself later is its own.
     const inDocument = navigation === 'open' && report.document !== true && !hashOnly;
     const submitted = navigation === 'open' && report.document === true && this.lastStep?.kind === 'submit' && within(this.lastStep, t, SUBMIT_LOAD_MS);
-    const caused = !NOT_CAUSED.has(source) && ((waiting && waiting.kind !== 'navigate' && within(waiting, t, CAUSE_MS)) || within(this.lastStep, t, RECENT_MS)
+    // The last step only, which a new document clears: a click that opened
+    // the page being left is no cause of the browser's Back from it.
+    const scripted = SCRIPTABLE.has(source) && (this.lastStep?.kind === 'click' || this.lastStep?.kind === 'submit') && within(this.lastStep, t, RECENT_MS);
+    const caused = (!NOT_CAUSED.has(source) || scripted) && ((waiting && waiting.kind !== 'navigate' && within(waiting, t, CAUSE_MS)) || within(this.lastStep, t, RECENT_MS)
       || (inDocument && within(this.lastStep, t, FOLD_MS)) || submitted);
     if (report.document === true) this.lastStep = null;
     if (caused || (report.typing === true && navigation === 'open' && report.document !== true)) return null;
