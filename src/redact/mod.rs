@@ -157,6 +157,8 @@ pub struct Redactor {
     /// Reading a WebSocket message: what it masks is remembered apart
     /// ([`Redactor::reading_frame`]).
     in_frame: bool,
+    /// Reading the headers of a response ([`Redactor::response_headers_redacted`]).
+    in_response_headers: bool,
 }
 
 /// Where a value a pass of [`Redactor::adding`] masked is remembered.
@@ -625,6 +627,16 @@ impl Redactor {
         }
     }
 
+    /// [`Redactor::headers_redacted`] for the headers of a response: an
+    /// `X-Forwarded-For` there is the server echoing what reached it, often
+    /// its own address or a proxy's, so its addresses are masked but not
+    /// remembered.
+    pub(super) fn response_headers_redacted(&mut self, headers: &mut Value) {
+        let was = std::mem::replace(&mut self.in_response_headers, true);
+        self.headers_redacted(headers);
+        self.in_response_headers = was;
+    }
+
     /// One header value, replaced only when its redaction differs.
     fn redact_header_in_place(&mut self, name: &str, text: &mut String) {
         if let Some(redacted) = self.header_value_changed(name, text) {
@@ -677,11 +689,14 @@ impl Redactor {
         for (index, span) in spans.into_iter().enumerate() {
             out.push_str(&text[last..span.start]);
             let address = &text[span.clone()];
-            out.push_str(&if index == 0 && rules::remembers_address_header(name) {
-                self.mask_as(address, Recall::Address)
-            } else {
-                self.mask_only(address)
-            });
+            let echoed = self.in_response_headers && name.eq_ignore_ascii_case("x-forwarded-for");
+            out.push_str(
+                &if index == 0 && !echoed && rules::remembers_address_header(name) {
+                    self.mask_as(address, Recall::Address)
+                } else {
+                    self.mask_only(address)
+                },
+            );
             last = span.end;
         }
         out.push_str(&text[last..]);
@@ -2924,6 +2939,34 @@ mod tests {
             r.redact_text("at 12:2401:4900:1c2a:8f3e::12 ok"),
             "at 12:2401:4900:1c2a:8f3e::12 ok"
         );
+    }
+
+    #[test]
+    fn an_echoed_forwarded_for_in_a_response_is_not_remembered() {
+        let mut r = Redactor::new();
+        let mut event = json!({"requestId": "1", "type": "XHR", "response": {"url": "https://a.test/", "status": 200, "headers": {"X-Forwarded-For": "151.101.1.69"}, "mimeType": "text/html", "protocol": "h2"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceived", &mut event),
+            Verdict::Keep
+        );
+        assert_eq!(event["response"]["headers"]["X-Forwarded-For"], MASK);
+        let mut extra = json!({"requestId": "1", "headers": {"x-forwarded-for": "151.101.1.70"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceivedExtraInfo", &mut extra),
+            Verdict::Keep
+        );
+        assert_eq!(extra["headers"]["x-forwarded-for"], MASK);
+        assert_eq!(
+            r.redact_text("server 151.101.1.69 and 151.101.1.70 ok"),
+            "server 151.101.1.69 and 151.101.1.70 ok"
+        );
+        // A client header in a response is still the client's: Wikipedia's `X-Client-IP`.
+        let mut event = json!({"requestId": "2", "type": "XHR", "response": {"url": "https://a.test/", "status": 200, "headers": {"X-Client-IP": "49.36.17.201"}, "mimeType": "text/html", "protocol": "h2"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceived", &mut event),
+            Verdict::Keep
+        );
+        assert_eq!(r.redact_text("from 49.36.17.201"), "from [redacted]");
     }
 
     #[test]
