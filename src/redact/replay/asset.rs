@@ -154,8 +154,15 @@ impl Redactor {
     /// rrweb never records as such. `None` when nothing changes. A URL in a
     /// string is the CSS pass's.
     fn css_strings_redacted(&mut self, css: &str) -> Option<String> {
+        // A quoted string, escapes and line continuations (`\` and a line
+        // break) included; group 1 or 2 is its text. A comment matches too,
+        // with neither group.
+        static STRING: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"/\*(?s:.*?)\*/|"((?:[^"\\\n]|\\(?s:.))*)"|'((?:[^'\\\n]|\\(?s:.))*)'"#)
+                .expect("CSS string pattern is valid")
+        });
         let mut spliced = super::Splice::default();
-        for caps in super::CSS_STRING.captures_iter(css) {
+        for caps in STRING.captures_iter(css) {
             // A comment has neither group.
             let Some(text) = caps.get(1).or_else(|| caps.get(2)) else {
                 continue;
