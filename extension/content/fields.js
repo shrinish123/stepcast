@@ -189,7 +189,7 @@
 
   const meaningful = (text, max) => (NO_NAME.test(text ?? '') ? '' : clip(text, max));
   /** A video's length, as a badge over its thumbnail shows or says it. */
-  const DURATION = /^\s*(\d{1,2}(:\d{2}){1,2}|(\d+ (hours?|minutes?|seconds?)(, )?)+)\s*$/i;
+  const DURATION = /^\s*(\d{1,2}(:\d{2}){1,2}|(\d+ (hours?|minutes?|seconds?)(, )?)+)(\s+(now playing|watch later|add to queue|keep hovering to play|live|new))*\s*$/i;
 
   /** Whether `el` is a link that goes to a page, such as a product's. */
   function leadsToPage(el) {

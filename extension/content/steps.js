@@ -132,30 +132,41 @@
     return '';
   }
 
-  // What was typed, to keep it out of everything a step says about an
-  // element: a page copies it into captions, attributes and previews, which
-  // no rule about where a name comes from can tell from the page's own words.
-  // Values are kept as they are typed (and as fields come into the page), so
-  // a step only compares the few strings it says with them. Compared here
-  // only; none of it is sent. Kept for the page's life, so a field since
-  // cleared (a chat box) still counts.
-  //
-  // A secret is looked for by any part of it; other values (a search, a name)
-  // as a whole word or phrase, or a name would lose itself to every value it
-  // shares four letters with.
+  // A step never says what the recording hides: a password, a code, a card,
+  // a token, and an email address, phone number or person's name. A page
+  // copies what is typed into captions, attributes and previews, which no
+  // rule about where a name comes from can tell from its own words, so such a
+  // value is kept here and a step's strings are compared with it. Any other
+  // value (a search, a comment) is in its own input step for all to read,
+  // and is not looked for. Values are kept as they are typed (and as fields
+  // come into the page), for the recording's life: the next page of the tab
+  // is given them by the worker. They are never sent to the host.
 
-  /** The shortest value looked for; a secret's parts of this many characters, or digits, count. */
+  /** The shortest value looked for. */
   const MIN_TYPED = 3;
-  const SECRET_RUN = 4;
+  /** A part of a hidden value this long is it; one with a digit in it, this long; a secret's digits, this long. */
+  const LETTER_RUN = 6;
+  const MIXED_RUN = 4;
   const SECRET_DIGIT_RUN = 3;
   /** Past values kept at most, and characters of each value. */
   const MAX_PAST_VALUES = 500;
   const MAX_TYPED_LENGTH = 20000;
+  /** Values carried to the next page at most. */
+  const MAX_CARRIED = 100;
   /** Inputs whose value is not typed text. */
-  const NOT_TYPED = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'hidden', 'image', 'range', 'color', 'file']);
-  /** Values the host redacts by their shape (src/redact/rules.rs), wherever they are typed. */
+  const NOT_TYPED = new Set([
+    'button', 'submit', 'reset', 'checkbox', 'radio', 'hidden', 'image', 'range', 'color', 'file',
+    'date', 'time', 'datetime-local', 'month', 'week',
+  ]);
+  /** Values the host redacts by their shape (src/redact/rules.rs), and ones written as a key with a secret. */
   const SECRET_SHAPE =
-    /eyJ[\w-]{5,}\.[\w-]*\.[\w-]{5,}|(^|\W)((sk|pk|rk)[-_](live|test|proj|ant)[-_]|gh[pousr]_|github_pat_|xox[abpers]-|xapp-|glpat-|npm_|hf_|whsec_|AKIA|ASIA|AIza|SG\.)[\w-]{8,}|-----BEGIN |^\s*(bearer|basic|token|bot)\s+\S{8,}|^\s*[A-Z]{5}\d{4}[A-Z]\s*$/i;
+    /eyJ[\w-]{5,}\.[\w-]*\.[\w-]{5,}|(^|\W)((sk|pk|rk)[-_](live|test|proj|ant)[-_]|gh[pousr]_|github_pat_|xox[abpers]-|xapp-|glpat-|npm_|hf_|whsec_|AKIA|ASIA|AIza|SG\.)[\w-]{8,}|-----BEGIN |^\s*(bearer|basic|token|bot)\s+\S{8,}|^\s*[A-Z]{5}\d{4}[A-Z]\s*$|\b(password|passwd|pwd|secret|token|api[\s_-]?key|otp|pin)\s*([:=]|\sis\s)\s*\S{3,}/i;
+  const EMAIL = /^\s*[^\s@]+@[^\s@]+\.[^\s@]+\s*$/;
+  /** Words of a sign-in form's own, which a password often holds too. */
+  const UI_WORDS = /\b(password|passcode|log ?in|sign ?(in|up)|show|hide|forgot|reset|remember|continue|account|email|e-mail|username|submit|confirm|change|verify|search|phone|card|google|apple|facebook)\b/g;
+  /** A field for a person's name, by its autocomplete, name or id. */
+  const NAME_AUTOCOMPLETE = /(^|\s)(name|given-name|additional-name|family-name|nickname)(\s|$)/i;
+  const NAME_FIELD = /^(your[-_]?)?((full|first|last|middle|given|family|sur|display)[-_]?)?name$/i;
 
   /** A card number (13 to 19 digits that pass the Luhn check) or a 12-digit id. */
   function secretNumber(text) {
@@ -171,74 +182,108 @@
     return sum % 10 === 0;
   }
 
+  /** Why a value is hidden by what it is, or null. */
+  function shapeKind(text) {
+    if (SECRET_SHAPE.test(text) || secretNumber(text)) return 'secret';
+    if (EMAIL.test(text)) return 'email';
+    const digits = text.replace(/\D/g, '').length;
+    const phone = /^\s*\+?[\d\s().-]+$/.test(text) && !/^\s*\d{4}-\d\d-\d\d/.test(text) && digits >= 7 && digits <= 15;
+    return phone ? 'phone' : null;
+  }
+
+  /** Why the field `el` hides what is typed in it, or null when its values say. */
+  function fieldKind(el) {
+    if (inputType(el) === 'password' || attr(el, 'maxlength') === '1' || fields.isSecretField(el)) return 'secret';
+    const autocomplete = attr(el, 'autocomplete');
+    if (inputType(el) === 'email' || /\bemail\b/i.test(autocomplete)) return 'email';
+    if (inputType(el) === 'tel' || /\btel\b/i.test(autocomplete)) return 'phone';
+    if (NAME_AUTOCOMPLETE.test(autocomplete) || NAME_FIELD.test(attr(el, 'name')) || NAME_FIELD.test(attr(el, 'id'))) return 'name';
+    return null;
+  }
+
   /** Text in one case, with its spaces as one each. */
   const flat = (text) => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
   /** And without the spaces and signs a page may split a secret by. */
   const squash = (text) => flat(text).replace(/[^\p{L}\p{N}]+/gu, '');
 
-  /** Each field's value, the values no field holds any more, and each field's state. */
+  /** The hidden values: what fields hold now, and what no field holds any more. */
   const current = new Set();
   const past = new Map();
   const fieldState = new WeakMap();
+  const fieldKinds = new WeakMap();
   /** The boxes of a code typed a character each, which stand for one value. */
-  const codeBoxes = new Set();
+  let codeBoxes = [];
   const code = {};
 
-  const compared = (text, secret) => ({ flat: flat(text), squashed: squash(text), secret: secret || SECRET_SHAPE.test(text) || secretNumber(text) });
+  const compared = (text, kind) => ({ flat: flat(text), squashed: squash(text), kind });
 
-  function remember(state) {
-    if (!state.value) return;
-    const key = `${state.value.secret ? 's' : 'p'}${state.value.flat}`;
+  function keepPast(value) {
+    if (!value) return;
+    const key = `${value.kind} ${value.flat}`;
     past.delete(key);
-    past.set(key, state.value);
+    past.set(key, value);
     if (past.size > MAX_PAST_VALUES) past.delete(past.keys().next().value);
   }
 
-  /** Keeps `text` as what `field` holds now; `secret` says whether its value is one. */
-  function keepValue(field, text, secret) {
+  /** Keeps `text` as what `field` holds now; `kindOfField()` says why the field hides it, if it does. */
+  function keepValue(field, text, kindOfField) {
     if (typeof text !== 'string') return;
     const raw = text.slice(0, MAX_TYPED_LENGTH);
     let state = fieldState.get(field);
+    if (state && current.has(state) && raw === state.raw) return;
+    if (!raw && !state) return;
+    // Asked once, as it reads the field's labels.
+    if (!fieldKinds.has(field)) fieldKinds.set(field, kindOfField());
+    const kind = fieldKinds.get(field) ?? shapeKind(raw);
     if (!state) {
-      if (!raw) return;
-      // Asked once, as it reads the field's labels; it stays secret after.
-      state = { raw: '', value: null, secret: secret(), deleting: false };
+      if (!kind || !raw) return;
+      state = { el: field === code ? null : new WeakRef(field), raw: '', value: null, deleting: false };
       fieldState.set(field, state);
-      current.add(state);
+      // A page that draws its fields anew, over and over, is pruned as it goes.
+      if (current.size >= MAX_CARRIED) dropGone();
     }
-    if (raw === state.raw) return;
     // Typing goes on from the last value. What a field held before it was
     // cut back, replaced or cleared is kept too.
     if (!raw.startsWith(state.raw)) {
       const deleting = state.raw.startsWith(raw);
-      if (!(deleting && state.deleting)) remember(state);
+      if (!(deleting && state.deleting)) keepPast(state.value);
       state.deleting = deleting;
     } else state.deleting = false;
+    if (!kind) keepPast(state.value);
     state.raw = raw;
-    state.value = raw ? compared(raw, state.secret) : null;
+    state.value = raw && kind ? compared(raw, kind) : null;
+    current.add(state);
+  }
+
+  /** Lets go of the fields that left the page, keeping what they held. */
+  function dropGone() {
+    for (const state of current) {
+      const el = state.el?.deref();
+      if (state.el && (!el || el.isConnected === false)) {
+        keepPast(state.value);
+        state.raw = '';
+        state.value = null;
+        current.delete(state);
+      }
+    }
   }
 
   /** Keeps what `el` holds, if it is a field or an editor. */
   function noteValue(el) {
     const host = editingHost(el);
     if (host) {
-      keepValue(host, host.textContent ?? '', () => isSecretEditor(host));
+      keepValue(host, host.textContent ?? '', () => (isSecretEditor(host) ? 'secret' : null));
       return;
     }
     const tag = el?.tagName;
     if (tag !== 'TEXTAREA' && (tag !== 'INPUT' || NOT_TYPED.has(inputType(el)))) return;
-    const box = attr(el, 'maxlength') === '1';
-    keepValue(el, el.value, () => box || inputType(el) === 'password' || fields.isSecretField(el));
-    const state = fieldState.get(el);
     // A password field a button turned into text, or one the page marked since.
-    if (state && !state.secret && fields.secretOnce?.has(el)) {
-      state.secret = true;
-      if (state.value) state.value.secret = true;
-    }
-    if (box) {
-      codeBoxes.add(el);
-      keepValue(code, [...codeBoxes].filter((other) => other.isConnected).map((other) => other.value).join(''), () => true);
-    }
+    if (fields.secretOnce?.has(el)) fieldKinds.set(el, 'secret');
+    keepValue(el, el.value, () => fieldKind(el));
+    if (attr(el, 'maxlength') !== '1') return;
+    codeBoxes = codeBoxes.filter((box) => box.deref()?.isConnected);
+    if (!codeBoxes.some((box) => box.deref() === el)) codeBoxes.push(new WeakRef(el));
+    keepValue(code, codeBoxes.map((box) => box.deref().value).join(''), () => 'secret');
   }
 
   /** The shadow roots searched for fields. */
@@ -282,57 +327,85 @@
   }
 
   /** Every value to look for. */
-  function typedValues() {
+  function hiddenValues() {
     noteEditors();
     // A script may have written the focused field since its last event.
     if (focused) noteValue(focused.el);
+    dropGone();
     const values = [...past.values()];
     for (const { value } of current) if (value) values.push(value);
     return values.filter((value) => value.flat.length >= MIN_TYPED);
   }
 
-  /** Whether `text` holds a part of the secret `value`, however the page split or restyled it. */
-  function repeatsSecret(text, value) {
-    const joined = squash(text);
-    if (text.includes(value.flat) || (value.squashed.length >= MIN_TYPED && joined.includes(value.squashed))) return true;
-    for (let at = 0; at + SECRET_DIGIT_RUN <= joined.length; at += 1) {
-      const run = joined.slice(at, at + SECRET_RUN);
-      if (run.length === SECRET_RUN && value.squashed.includes(run)) return true;
-      const digits = joined.slice(at, at + SECRET_DIGIT_RUN);
-      if (/^\d+$/.test(digits) && value.squashed.includes(digits)) return true;
+  /** Tells the worker what the next page of the tab must not say either. */
+  function carryHidden() {
+    const values = hiddenValues().slice(-MAX_CARRIED);
+    if (values.length > 0) post({ stepcast: 'typed', values: values.map(({ kind, flat: value }) => [kind, value]) });
+  }
+
+  /** Takes what the worker carried from the pages before. */
+  function takeCarried(values) {
+    if (!Array.isArray(values)) return;
+    for (const [kind, value] of values) if (typeof value === 'string') keepPast(compared(value, kind));
+  }
+
+  const isWord = (character) => /[\p{L}\p{N}]/u.test(character ?? '');
+
+  /** Whether `text` holds `word` with no letter or digit against it. */
+  function holdsWord(text, word) {
+    for (let at = text.indexOf(word); at !== -1; at = text.indexOf(word, at + 1)) {
+      if (!isWord(text[at - 1]) && !isWord(text[at + word.length])) return true;
     }
     return false;
   }
 
-  /** Whether `text` holds `value` as a phrase, or, one word, as a whole word; or is cut short inside it. */
-  function repeatsWords(text, value) {
-    const word = /[\p{L}\p{N}]/u;
-    for (let at = text.indexOf(value.flat); at !== -1; at = text.indexOf(value.flat, at + 1)) {
-      if (value.flat.includes(' ')) return true;
-      if (!word.test(text[at - 1] ?? '') && !word.test(text[at + value.flat.length] ?? '')) return true;
+  /** Whether `text` holds `value`, or enough of it, however the page split or restyled it. */
+  function repeats(text, value) {
+    // A name is looked for by each of its words.
+    if (value.kind === 'name') {
+      return holdsWord(text, value.flat) || value.flat.split(' ').some((word) => word.length >= MIN_TYPED && holdsWord(text, word));
     }
-    // A name cut at its length, or by the page, ends in the start of the value.
-    const stem = /(…|\.\.\.)$/.exec(text) && text.replace(/(…|\.\.\.)$/, '').trimEnd();
-    if (!stem) return false;
-    for (let at = 0; at + MIN_TYPED <= stem.length; at += 1) {
-      if ((at === 0 || !word.test(stem[at - 1])) && value.flat.startsWith(stem.slice(at))) return true;
+    if (value.kind === 'email') {
+      const local = value.flat.split('@')[0];
+      if (local.length >= MIN_TYPED && holdsWord(text, local)) return true;
+    }
+    // A sign-in form's own words are not the password that holds them.
+    const segments = text.replace(UI_WORDS, '|').split('|').map(squash);
+    const uiOnly = !squash(value.flat.replace(UI_WORDS, ''));
+    const whole = !uiOnly && (text.includes(value.flat) || (value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed)));
+    if (whole) return true;
+    for (const part of segments) {
+      for (let at = 0; at + SECRET_DIGIT_RUN <= part.length; at += 1) {
+        const long = part.slice(at, at + LETTER_RUN);
+        if (long.length === LETTER_RUN && value.squashed.includes(long)) return true;
+        const mixed = part.slice(at, at + MIXED_RUN);
+        if (mixed.length === MIXED_RUN && /\d/.test(mixed) && value.squashed.includes(mixed)) return true;
+        const digits = part.slice(at, at + SECRET_DIGIT_RUN);
+        if (value.kind === 'secret' && /^\d+$/.test(digits) && value.squashed.includes(digits)) return true;
+      }
+    }
+    // Cut short, by the name's length or by the page.
+    if (!/(…|\.\.\.)$/.test(text)) return false;
+    const stem = squash(text);
+    for (let at = 0; at + MIXED_RUN <= stem.length; at += 1) {
+      if (value.squashed.startsWith(stem.slice(at))) return true;
     }
     return false;
   }
 
-  /** `said`, or '' for each of its strings that repeats what was typed. */
-  function withoutTyped(said) {
+  /** `said`, or '' for each of its strings that holds a hidden value: never part of one. */
+  function withoutHidden(said) {
     const out = { ...said };
     let values = null;
     for (const [key, text] of Object.entries(said)) {
       if (!text) continue;
-      values ??= typedValues();
-      const plain = flat(text);
-      // An id or test id is told from a secret by the whole of it: parts of words are common in them.
-      const whole = key === 'testid' || key === 'id';
-      const repeats = (value) =>
-        value.secret ? (whole ? value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed) : repeatsSecret(plain, value)) : repeatsWords(plain, value);
-      if (values.some(repeats)) out[key] = '';
+      values ??= hiddenValues();
+      // An id or test id is told by the whole of a value: parts of words are common in them.
+      const held =
+        key === 'testid' || key === 'id'
+          ? (value) => value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed)
+          : (value) => repeats(flat(text), value);
+      if (values.some(held)) out[key] = '';
     }
     return out;
   }
@@ -365,8 +438,8 @@
     // away: an id or test id may hold what the mark hides (an email).
     const masked = isMasked(el);
     const id = masked ? { testid: '', testidAttr: '' } : testId(el);
-    let said = withoutTyped({ name: stepName(el), testid: id.testid, id: masked ? '' : attr(el, 'id'), placeholder: masked ? '' : attr(el, 'placeholder') });
-    said = { ...said, ...withoutTyped({ context: said.name ? '' : stepContext(el) }) };
+    let said = withoutHidden({ name: stepName(el), testid: id.testid, id: masked ? '' : attr(el, 'id'), placeholder: masked ? '' : attr(el, 'placeholder') });
+    said = { ...said, ...withoutHidden({ context: said.name ? '' : stepContext(el) }) };
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
@@ -470,6 +543,7 @@
     try {
       const sending = runtime.sendMessage({ ...message, protocol: PROTOCOL }).then(
         (reply) => {
+          takeCarried(reply?.typed);
           if (reply?.recording === false && arms === armsAtSend) stop();
         },
         () => {},
@@ -1107,6 +1181,7 @@
     leaving = window === window.top;
     try {
       flushTyping({ leaving: true });
+      carryHidden();
     } finally {
       leaving = false;
     }

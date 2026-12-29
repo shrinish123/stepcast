@@ -661,7 +661,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   box.textContent = '';
   holding(box, null);
   chat.fire('focusout', box);
-  assert.deepEqual(chat.sent.map((m) => m.value), ['[redacted]']);
+  assert.deepEqual(chat.sent.filter((m) => m.stepcast === 'step').map((m) => m.value), ['[redacted]']);
 
   // An editor in a marked panel, taken out of it before its typing is sent.
   const page = loadPage();
@@ -673,7 +673,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   draft.parentElement = null;
   draft.parentNode = null;
   page.context.__stepcastDisarm();
-  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
+  assert.deepEqual(page.sent.filter((message) => message.stepcast === 'step').map((m) => m.value), ['[redacted]']);
 
   // A focused field in a marked panel, taken out of it before the page goes away.
   const form = loadPage();
@@ -684,7 +684,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   field.parentElement = null;
   field.parentNode = null;
   form.window.dispatch('pagehide', { isTrusted: true });
-  assert.deepEqual(form.sent.map((m) => m.value), ['[redacted]']);
+  assert.deepEqual(form.sent.filter((m) => m.stepcast === 'step').map((m) => m.value), ['[redacted]']);
 });
 
 test('a field marked when it got focus is redacted at its change, after the mark is gone', () => {
@@ -829,7 +829,7 @@ test('typing in a focused field with no change event yet is sent when disarmed o
     field.value = 'Quarterly plan';
     page.fire('input', field);
     leave(page);
-    assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]', 'Quarterly plan']);
+    assert.deepEqual(page.sent.filter((message) => message.stepcast === 'step').map((m) => m.value), ['[redacted]', 'Quarterly plan']);
   }
 });
 
@@ -2404,7 +2404,7 @@ test('where an element is is blanked too, and so is a placeholder, a test id and
 });
 
 test('a field since cleared still counts, typed or written by a password manager', () => {
-  const { page, field } = typedPage('');
+  const { page, field } = typedPage('', { type: 'password' });
   for (const value of ['s', 'sec', 'secret plan', '']) {
     field.value = value;
     page.fire('input', field, { trusted: value !== 'sec' });
@@ -2422,7 +2422,7 @@ test('the boxes of a code typed a character each stand for one value', () => {
 
 test('what is typed in an editor is kept out, though the message was sent and the editor cleared', () => {
   const page = loadPage();
-  const editor = el('div', { attrs: { contenteditable: 'true' }, props: { isContentEditable: true } });
+  const editor = el('div', { attrs: { contenteditable: 'true', 'aria-label': 'Recovery phrase' }, props: { isContentEditable: true } });
   editor.textContent = 'meet at the harbor';
   page.fire('input', editor);
   page.fire('keydown', editor, { key: 'Enter' });
@@ -2497,21 +2497,83 @@ test('a blank click waits for a late change, and holds up nothing meanwhile', ()
   assert.equal(page.sent.length, 1);
 });
 
-test('another value is looked for as a whole phrase, or as a whole word if it is one', () => {
-  const says = (value, text) => {
-    const { page } = typedPage(value);
-    return clicked(page, () => el('button', { text })).split('|')[0];
-  };
-  assert.equal(says('headphones', 'Sony Wireless Headphone'), 'Sony Wireless Headphone');
-  assert.equal(says('head', 'Headphones'), 'Headphones');
-  assert.equal(says('headphones', 'All Headphones here'), '');
-  assert.equal(says('Priya', 'Hi Priya!'), '');
-  assert.equal(says('priya sharma', 'Signed in as  Priya\n Sharma'), '');
-  assert.equal(says('priya sharma', 'Priya'), 'Priya');
-  // Cut short at its length, or by the page.
-  assert.equal(says('violet harbor at dawn', 'Draft: violet harbor…'), '');
-  assert.equal(says('violet harbor', 'More…'), 'More…');
-  assert.equal(says('ab', 'ab'), 'ab');
+/** The name of a button that says `text`, on a page where a field made with `options` holds `value`. */
+function said(value, text, { attrs = { type: 'text' } } = {}) {
+  const { page, fields } = typedPage('');
+  fields.splice(0, 1, el(attrs.type === 'textarea' ? 'textarea' : 'input', { attrs, props: { value } }));
+  page.inject();
+  return clicked(page, () => el('button', { text })).split('|')[0];
+}
+
+test('a value its own input step shows is not looked for: names that hold it are kept', () => {
+  for (const [value, text] of [
+    ['headphones', 'Sony WH-1000XM5 Wireless Headphones'],
+    ['boat', 'boAt Airdopes 141'],
+    ['the launch date moved to friday', 'the launch date moved to friday'],
+    ['violet harbor', 'Open violet-harbor'],
+  ]) {
+    assert.equal(said(value, text), text);
+    assert.equal(said(value, text, { attrs: { type: 'search', name: 'q' } }), text);
+  }
+});
+
+test('a name field is looked for by each of its words', () => {
+  for (const attrs of [{ type: 'text', autocomplete: 'name' }, { type: 'text', autocomplete: 'given-name' }, { type: 'text', name: 'full_name' }]) {
+    assert.equal(said('Priya Sharma', 'Hi, Priya', { attrs }), '', JSON.stringify(attrs));
+    assert.equal(said('Priya Sharma', 'Sharma, Priya', { attrs }), '');
+    assert.equal(said('Priya Sharma', 'Priyanka shoes', { attrs }), 'Priyanka shoes');
+  }
+});
+
+test('an email address is looked for by its local part and its squashed form, a phone number by its digits', () => {
+  const email = { type: 'email' };
+  assert.equal(said('priya.s@example.com', 'Account of priya.s', { attrs: email }), '');
+  assert.equal(said('priyasharma@example.com', 'priyasharma-example-com', { attrs: email }), '');
+  assert.equal(said('priya@example.com', 'Email preferences', { attrs: email }), 'Email preferences');
+  // Typed in a field of another kind, it is hidden by its shape.
+  assert.equal(said('priya@example.com', 'Signed in as priya'), '');
+  assert.equal(said('98765 43210', 'Call +91 98765-43210', { attrs: { type: 'tel' } }), '');
+  assert.equal(said('98765 43210', 'Sale 2026', { attrs: { type: 'tel' } }), 'Sale 2026');
+});
+
+test("a sign-in form's own words are not the password that holds them", () => {
+  const password = { type: 'password' };
+  for (const [value, text] of [
+    ['Passw0rd!x9', 'Forgot password?'],
+    ['Passw0rd!x9', 'Show password'],
+    ['mylogin2024', 'Log in'],
+    ['password', 'Show password'],
+    ['sunshine@123', 'Sunday offers'],
+    ['google-fan-77', 'Continue with Google'],
+  ]) {
+    assert.equal(said(value, text, { attrs: password }), text, `${value} ${text}`);
+  }
+  assert.equal(said('password123', 'Copy password123', { attrs: password }), '');
+  assert.equal(said('correct horse battery', 'correct hor…', { attrs: password }), '');
+  assert.equal(said('violet harbor', 'harbor', { attrs: password }), '');
+  assert.equal(said('mylogin2024', 'Year 2024', { attrs: password }), '');
+});
+
+test('a field that leaves the page is let go of, and what it held still counts', () => {
+  const { page, fields } = typedPage('');
+  const field = el('input', { attrs: { type: 'password' }, props: { value: 'violet harbor' } });
+  fields.splice(0, 1, field);
+  page.inject();
+  field.isConnected = false;
+  fields.splice(0, 1);
+  assert.equal(clicked(page, () => el('button', { text: 'violet harbor' })), '|');
+  assert.equal(clicked(page, () => el('button', { text: 'violet harbor' })), '|');
+});
+
+test('hidden values are handed to the worker as the page goes, and taken from it on the next', async () => {
+  const { page } = typedPage('violet harbor', { type: 'password' });
+  page.window.dispatch('pagehide', { isTrusted: true });
+  const carried = page.sent.find((message) => message.stepcast === 'typed');
+  assert.deepEqual(JSON.parse(JSON.stringify(carried.values)), [['secret', 'violet harbor']]);
+  const next = loadPage({ performance: { timeOrigin: 1, getEntriesByType: () => [] } });
+  next.runtime.reply = { recording: true, typed: carried.values };
+  await tick();
+  assert.equal(clicked(next, () => el('button', { text: 'Continue as violet harbor' })), '|');
 });
 
 test('a value shaped like a secret is one, wherever it is typed', () => {
@@ -2534,7 +2596,7 @@ test('a password, a one-time code and a card field are secret fields', () => {
 });
 
 test('what a field held before it was cut back or replaced still counts', () => {
-  const { page, field } = typedPage('');
+  const { page, field } = typedPage('', { type: 'password' });
   for (const value of ['violet', 'violet harbor', 'violet', 'x']) {
     field.value = value;
     page.fire('input', field);

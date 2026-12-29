@@ -307,13 +307,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
     if (sender.frameId === 0) recorder.onPage(tabId, message);
-    reply({ recording: recorder.sessions.has(tabId) });
+    // A new page is given what the pages before it must not let a step say.
+    const typed = recorder.typedOn(tabId);
+    reply({ recording: recorder.sessions.has(tabId), ...(typed.length > 0 ? { typed } : {}) });
     return false;
   }
-  if (message?.stepcast === 'step' || message?.stepcast === 'frame' || message?.stepcast === 'custom' || message?.stepcast === 'posts') {
+  if (message?.stepcast === 'step' || message?.stepcast === 'frame' || message?.stepcast === 'custom' || message?.stepcast === 'posts' || message?.stepcast === 'typed') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
-    if (message.stepcast === 'step') recorder.onStep(tabId, message);
+    if (message.stepcast === 'typed') recorder.onTyped(tabId, message.values);
+    else if (message.stepcast === 'step') recorder.onStep(tabId, message);
     else if (message.stepcast === 'custom') recorder.onCustom(tabId, message, { frameId: sender.frameId, origin: sender.origin ?? '' });
     // content/custom-log.js asks, in a new document, only for the answer below.
     else if (message.stepcast === 'frame') recorder.onFrameLoaded(tabId);
