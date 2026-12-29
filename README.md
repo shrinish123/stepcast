@@ -716,10 +716,11 @@ cd extension && npm ci && npm run lint && npm test
 ```
 
 To work on the report's look, set `STEPCAST_TEMPLATES=$PWD/templates`:
-`stepcast report <session>` then reads the scripts, styles and font from there,
-and `--watch` rebuilds the report on every change, without rebuilding stepcast.
-The markup, `templates/report.html`, is compiled in: after editing it run
-`cargo run -- report <session>`, whose debug build takes about 5 seconds.
+`cargo run -- report <session>` then reads the scripts, styles and font from
+there (an installed, older `stepcast` would ignore the variable), and
+`cargo run -- report <session> --watch` rebuilds the report on every change.
+The markup, `templates/report.html`, is compiled in: after editing it run the
+command again, which takes about 5 seconds to build.
 
 After you update an unpacked build of the extension (a `git pull`, or your own
 change), open `chrome://extensions` and click Reload on stepcast. Chrome keeps

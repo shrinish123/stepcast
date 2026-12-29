@@ -244,6 +244,9 @@ pub fn run() -> Result<()> {
                 );
             }
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
+            if let Some(templates) = &templates {
+                eprintln!("stepcast: reading templates from {}", templates.display());
+            }
             // The builder's errors say what failed, not where.
             let build = |video| {
                 report::build_from(&dir, video, templates.as_deref())

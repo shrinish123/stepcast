@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -111,6 +112,57 @@ fn a_missing_template_is_an_error_that_names_it() {
     assert!(!dir.join(report::REPORT_FILE).exists());
 }
 
+#[test]
+fn carriage_returns_are_read_as_the_browser_reads_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = session(tmp.path(), "s1");
+    let templates = tmp.path().join("templates");
+    copy_of_templates(&templates);
+    let script = templates.join("panels.js");
+    let unix = fs::read_to_string(&script).unwrap();
+    fs::write(&script, unix.replace('\n', "\r\n") + "// lone\r").unwrap();
+
+    let html = build(&dir, Some(&templates));
+
+    let expected = unix + "// lone\n";
+    let hash = format!("'sha256-{}'", STANDARD.encode(Sha256::digest(&expected)));
+    assert!(!html.contains('\r'));
+    assert!(html.contains(&format!("<script>{expected}</script>")));
+    assert!(html.contains(&hash));
+}
+
+#[test]
+fn links_and_pipes_are_not_read_into_a_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = session(tmp.path(), "s1");
+    let templates = tmp.path().join("templates");
+    copy_of_templates(&templates);
+    let outside = tmp.path().join("outside");
+    copy_of_templates(&outside);
+    let refused = |named: &str| {
+        let err = report::build_from(&dir, VideoMode::Auto, Some(&templates)).unwrap_err();
+        assert!(format!("{err:#}").contains(named), "{err:#}");
+    };
+
+    // A file that is a link.
+    let style = templates.join("panels.css");
+    fs::remove_file(&style).unwrap();
+    symlink(outside.join("panels.css"), &style).unwrap();
+    refused("panels.css");
+
+    // A pipe, which would otherwise wait for a writer.
+    fs::remove_file(&style).unwrap();
+    assert!(Command::new("mkfifo").arg(&style).status().unwrap().success());
+    refused("panels.css");
+
+    // A folder that is a link out of the templates.
+    fs::remove_file(&style).unwrap();
+    fs::copy(outside.join("panels.css"), &style).unwrap();
+    fs::remove_dir_all(templates.join("vendor")).unwrap();
+    symlink(outside.join("vendor"), templates.join("vendor")).unwrap();
+    refused("is outside");
+}
+
 struct Watching(Child);
 
 impl Drop for Watching {
@@ -132,7 +184,7 @@ fn watch_builds_again_when_a_template_changes() {
             .env("STEPCAST_HOME", tmp.path())
             .env(report::TEMPLATES_VAR, &templates)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -150,6 +202,11 @@ fn watch_builds_again_when_a_template_changes() {
     };
 
     assert!(next().ends_with(report::REPORT_FILE));
+    let mut said = String::new();
+    BufReader::new(child.0.stderr.as_mut().unwrap())
+        .read_line(&mut said)
+        .unwrap();
+    assert!(said.contains("reading templates from"), "{said}");
     append(&templates.join("panels.css"), ".watched { color: red }\n");
     let path = next();
 

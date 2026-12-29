@@ -5,8 +5,10 @@
 //! `report.html`, is compiled in by askama either way.
 
 use super::view;
-use anyhow::{Context, Result};
+use crate::host::files::open_regular;
+use anyhow::{Context, Result, ensure};
 use std::borrow::Cow;
+use std::io::Read;
 use std::path::Path;
 
 /// Names the `templates` folder `stepcast report` reads the page's files from.
@@ -71,16 +73,34 @@ impl Default for Assets {
 
 impl Assets {
     /// Reads every file from `dir`; one that is missing is an error, not a
-    /// silent fall back to the built-in one.
+    /// silent fall back to the built-in one. So is a link, a pipe, or a file
+    /// that a linked folder puts outside `dir`: what is read is written into
+    /// a report that is meant to be shared.
     pub fn read(dir: &Path) -> Result<Self> {
-        let bytes = |name: &str| {
+        let root = dir
+            .canonicalize()
+            .with_context(|| format!("reading {}", dir.display()))?;
+        let bytes = |name: &str| -> Result<Vec<u8>> {
             let path = dir.join(name);
-            std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
+            let reading = || format!("reading {}", path.display());
+            ensure!(
+                path.canonicalize().with_context(reading)?.starts_with(&root),
+                "{} is outside {}",
+                path.display(),
+                dir.display()
+            );
+            let mut bytes = Vec::new();
+            open_regular(&path)
+                .and_then(|mut file| file.read_to_end(&mut bytes))
+                .with_context(reading)?;
+            Ok(bytes)
         };
         let text = |name: &str| -> Result<Cow<'static, str>> {
             let text = String::from_utf8(bytes(name)?)
                 .with_context(|| format!("{} is not UTF-8", dir.join(name).display()))?;
-            Ok(text.into())
+            // As the HTML parser reads it: a script's hash is checked
+            // against its text with these line endings.
+            Ok(text.replace("\r\n", "\n").replace('\r', "\n").into())
         };
         Ok(Self {
             script: text(SCRIPT)?,
