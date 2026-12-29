@@ -276,6 +276,9 @@ enum Tag {
     Image,
     /// `<video>`, whose `poster` is an image.
     Video,
+    /// An SVG element that draws (`<svg>`, `<path>`, `<g>`, an animation...):
+    /// its geometry attributes are numbers ([`is_geometry`]).
+    Shape,
     Other,
 }
 
@@ -300,6 +303,7 @@ impl Tag {
             "image" | "feimage" => Self::Graphic,
             "img" | "source" => Self::Image,
             "video" => Self::Video,
+            name if SVG_SHAPES.contains(&name) => Self::Shape,
             _ => Self::Other,
         }
     }
@@ -1099,7 +1103,9 @@ impl Redactor {
             _ if text.is_empty() => Some(text),
             // An SVG shape's numbers draw it: a run of them read as text
             // (`229.232 0 0 229.232`) was masked, which broke the drawing.
-            _ if is_geometry(name, &text) => Some(text),
+            (Tag::Shape | Tag::Graphic, _) if is_geometry(name, &text) => {
+                Some(self.cards_in_geometry_masked(text))
+            }
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
             // Nothing a masked element's style names lets anything through.
@@ -2017,6 +2023,133 @@ fn too_large(data: &Map<String, Value>) -> Option<Map<String, Value>> {
     Some(out)
 }
 
+/// SVG elements, by lowercase tag name, that no HTML element shares a name with.
+const SVG_SHAPES: [&str; 26] = [
+    "svg",
+    "g",
+    "path",
+    "polygon",
+    "polyline",
+    "line",
+    "rect",
+    "circle",
+    "ellipse",
+    "use",
+    "symbol",
+    "defs",
+    "marker",
+    "pattern",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+    "clippath",
+    "mask",
+    "animate",
+    "animatetransform",
+    "animatemotion",
+    "set",
+    "text",
+    "tspan",
+    "textpath",
+];
+
+/// Where a card number is in SVG geometry: a run of 13 to 19 digits in
+/// groups apart by one space or `-` each, with no `.` touching it, that
+/// passes the Luhn check (`4111 1111 1111 1111`). A fraction's digits
+/// (`229.232 0 0 229.232`) are never part of one.
+fn geometry_card_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    // The groups of digits, and whether each is joined to the one before by
+    // one space or `-`.
+    let mut groups: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let joined = groups
+            .last()
+            .is_some_and(|(last, _)| last.end + 1 == start && matches!(bytes[last.end], b' ' | b'-'));
+        groups.push((start..i, joined));
+    }
+    let mut spans = Vec::new();
+    let mut first = 0;
+    while first < groups.len() {
+        let start = groups[first].0.start;
+        // A fraction's digits start no card.
+        if start > 0 && bytes[start - 1] == b'.' {
+            first += 1;
+            continue;
+        }
+        let mut digits = Vec::new();
+        let mut found = None;
+        for (index, (range, joined)) in groups.iter().enumerate().skip(first) {
+            if index > first && !joined {
+                break;
+            }
+            digits.extend(bytes[range.clone()].iter().map(|b| b - b'0'));
+            if digits.len() > 19 {
+                break;
+            }
+            let touches_dot = bytes.get(range.end) == Some(&b'.');
+            if digits.len() >= 13 && !touches_dot && luhn(&digits) {
+                found = Some((index, range.end));
+            }
+        }
+        match found {
+            Some((last, end)) => {
+                spans.push(start..end);
+                first = last + 1;
+            }
+            None => first += 1,
+        }
+    }
+    spans
+}
+
+/// Whether `digits` pass the Luhn check.
+fn luhn(digits: &[u8]) -> bool {
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &d)| {
+            let d = u32::from(d);
+            if i % 2 == 1 {
+                if d * 2 > 9 { d * 2 - 9 } else { d * 2 }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum % 10 == 0
+}
+
+impl Redactor {
+    /// SVG geometry ([`is_geometry`]) with any card number in it masked
+    /// ([`geometry_card_spans`]), the rest as drawn.
+    fn cards_in_geometry_masked(&mut self, text: String) -> String {
+        let spans = geometry_card_spans(&text);
+        if spans.is_empty() {
+            return text;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for span in spans {
+            out.push_str(&text[last..span.start]);
+            out.push_str(&self.mask(&text[span.clone()]));
+            last = span.end;
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+}
+
 /// SVG attributes that hold only numbers and the letters of path commands
 /// or transforms, by lowercase name.
 const GEOMETRY_ATTRIBUTES: [&str; 8] = [
@@ -2139,18 +2272,24 @@ mod tests {
             ),
             ("viewBox", "0 0 1024 1024"),
         ];
-        // Not geometry: as before, the text pass.
+        // Not geometry, or a card number in it: masked, as on main.
         let redacted = [
             ("d", "M4111111111111111 0"),
+            ("d", "M5555555555554444z"),
+            ("d", "M4111 1111 1111 1111"),
+            ("d", "M 4111-1111-1111-1111"),
+            ("d", "M 3782 822463 10005"),
+            ("values", "4111 1111 1111 1111"),
+            ("viewBox", "4111 1111 1111 1111"),
             ("d", "api_key=Zx81Kq0Pw2SECRET"),
             ("transform", "token=Zx81Kq0Pw2SECRET"),
         ];
-        let attributes = |name: &str, value: &str| {
+        let attributes_of = |tag: &str, name: &str, value: &str| {
             let mut r = Redactor::new();
             let mut page = ReplayPage::new();
             let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
                 {"type": 2, "id": 2, "tagName": "svg", "isSVG": true, "attributes": {}, "childNodes": [
-                    {"type": 2, "id": 3, "tagName": "path", "isSVG": true, "attributes": {name: value}, "childNodes": []}
+                    {"type": 2, "id": 3, "tagName": tag, "isSVG": true, "attributes": {name: value}, "childNodes": []}
                 ]}
             ]}}});
             let out = r.redact_replay_event(&mut page, snapshot).unwrap();
@@ -2159,12 +2298,29 @@ mod tests {
                 .unwrap_or_default()
                 .to_string()
         };
+        let attributes = |name: &str, value: &str| attributes_of("path", name, value);
         for (name, value) in kept {
             assert_eq!(attributes(name, value), value);
         }
         for (name, value) in redacted {
-            assert_ne!(attributes(name, value), value, "{name}={value}");
+            let out = attributes(name, value);
+            assert_ne!(out, value, "{name}={value}");
         }
+        // Only the card is masked: the drawing around it is kept.
+        assert_eq!(
+            attributes("d", "M2 3L4111 1111 1111 1111 9.5 1z"),
+            format!("M2 3L{MASK} 9.5 1z")
+        );
+        // On an element that is not an SVG shape, as on main: the text pass.
+        assert_ne!(
+            attributes_of("div", "values", "0 0 1024 1024 4111 1111 1111 1111"),
+            "0 0 1024 1024 4111 1111 1111 1111"
+        );
+        assert_ne!(
+            attributes_of("input", "d", "4111 1111 1111 1111"),
+            "4111 1111 1111 1111"
+        );
+        assert_eq!(attributes_of("animate", "values", "0;229.232;0"), "0;229.232;0");
     }
 
     impl Redactor {

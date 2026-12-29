@@ -303,7 +303,16 @@ test('the player runs to the end of the recording, past the replay\'s last chang
 });
 
 test('a page too large to record shows as such, not as the page before it', async () => {
-  const stage = { style: {}, dataset: {}, clientWidth: 640, clientHeight: 0, querySelector: () => null, append() {} };
+  const flags = new Set();
+  const stage = {
+    style: {},
+    dataset: {},
+    clientWidth: 640,
+    clientHeight: 0,
+    querySelector: () => null,
+    append() {},
+    toggleAttribute: (name, on) => (on ? flags.add(name) : flags.delete(name)),
+  };
   const listeners = {};
   const seek = { value: '0', addEventListener: (type, handler) => (listeners[type] = handler), setAttribute() {} };
   const hooks = { stage, seek };
@@ -315,10 +324,12 @@ test('a page too large to record shows as such, not as the page before it', asyn
   assert.equal(stage.dataset.stoppedLabel, undefined, 'the first page is shown');
   seek.value = '1';
   listeners.input();
-  assert.match(stage.dataset.stoppedLabel, /too large to replay/);
+  assert.equal(stage.dataset.stoppedLabel, 'This page was too large to replay.', 'no video or screenshots to name');
+  assert.equal(flags.has('data-too-large'), true, 'the page rrweb shows then is hidden');
   seek.value = '0';
   listeners.input();
   assert.equal(stage.dataset.stoppedLabel, undefined);
+  assert.equal(flags.has('data-too-large'), false);
 });
 
 test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', async () => {

@@ -1002,6 +1002,9 @@ test('a no-store stylesheet loaded before the debugger was attached is fetched w
     // resources) would make Chrome load a no-store sheet again, with cookies.
     const commands = fake.calls.map(([method]) => method);
     assert.equal(commands.some((method) => /^(CSS|DOM)\.|^Page\.getResource/.test(method)), false, commands.join());
+    // Sent, and naming no font or image: not fetched again for a later page.
+    assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/no-store.css', kind: 'style' }), null);
+    assert.equal(requests.length, 1);
     await recorder.stopAll();
   } finally {
     globalThis.fetch = realFetch;
@@ -1012,10 +1015,11 @@ test('a stylesheet fetched again is read no further than the asset limit', async
   const big = 'a'.repeat(MAX_ASSET_BYTES + 1);
   const requests = [];
   assert.equal(await fetchStylesheet('https://cdn.test/big.css', { fetch: cdn({ 'https://cdn.test/big.css': { body: big } }, requests) }), null);
-  assert.equal(await fetchStylesheet('https://cdn.test/plain.css', { fetch: cdn({ 'https://cdn.test/plain.css': { body: 'a{}', type: 'text/plain; charset=utf-8' } }, requests) }).then((r) => r.text), 'a{}');
+  assert.equal(await fetchStylesheet('https://cdn.test/plain.css', { fetch: cdn({ 'https://cdn.test/plain.css': { body: 'a{}', type: 'text/plain; charset=utf-8' } }, requests) }), null, 'not text/css');
+  assert.equal(await fetchStylesheet('https://cdn.test/utf8.css', { fetch: cdn({ 'https://cdn.test/utf8.css': { body: 'a{}', type: 'text/css; charset=utf-8' } }, requests) }).then((r) => r.text), 'a{}');
   assert.equal(await fetchStylesheet('file:///etc/passwd', { fetch: cdn({}, requests) }), null);
   assert.equal(await fetchStylesheet('https://cdn.test/gone.css', { fetch: async () => { throw new TypeError('offline'); } }), null);
-  assert.equal(requests.length, 2, 'no request for a file: URL');
+  assert.equal(requests.length, 3, 'no request for a file: URL');
 });
 
 test('a revalidated asset is read, a URL sent once is not read again on a later page, and an unsent one is given back', async () => {

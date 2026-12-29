@@ -164,6 +164,21 @@ impl Redactor {
             if was.trim().is_empty() || crate::redact::url::looks_like_url(was) {
                 continue;
             }
+            // As the page reads it: escapes (`\61 pi_key`) and line
+            // continuations undone. One that reads as something to redact
+            // is masked whole, as its escapes cannot be kept apart.
+            let joined = was
+                .replace("\\\r\n", "")
+                .replace("\\\n", "")
+                .replace("\\\r", "")
+                .replace("\\\u{c}", "");
+            let read = super::css_unescape(&joined);
+            if read != was {
+                if self.redact_text(&read) != read {
+                    spliced.replace(text.range(), was, Some(crate::redact::MASK.to_string()));
+                }
+                continue;
+            }
             let now = self.redact_text(was);
             if now == was {
                 continue;
@@ -191,7 +206,7 @@ impl Redactor {
 /// are; a face that is not shaped as allowed is left out. `None` when
 /// nothing is left, or when it comes to more than [`MAX_ASSET_BYTES`].
 fn stylesheet_asset(page: &ReplayPage, css: &str) -> Option<String> {
-    let css = without_comments(css);
+    let css = rules_only(&without_comments(css));
     let mut own = std::collections::HashSet::new();
     families_named(&css, |family| {
         own.insert(super::family_key(family));
@@ -219,6 +234,87 @@ fn stylesheet_asset(page: &ReplayPage, css: &str) -> Option<String> {
     }
     out.push_str(&css[last..]);
     (!out.trim().is_empty() && out.len() <= MAX_ASSET_BYTES).then_some(out)
+}
+
+/// At-rules whose block is a list of rules, read as the top level is.
+const RULE_LIST_AT_RULES: [&str; 7] = [
+    "@media",
+    "@supports",
+    "@layer",
+    "@container",
+    "@document",
+    "@scope",
+    "@starting-style",
+];
+
+/// `css`, which has no comments, with what the CSSOM keeps of it outside
+/// rules: a statement at the level of a list of rules that ends with `;`
+/// and is not an at-rule (`api_key=SECRET;`) is left out, and so is
+/// whatever follows the last rule. The rule lists of [`RULE_LIST_AT_RULES`]
+/// are read the same way; every other block is kept as it is.
+fn rules_only(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                i += string_end(&css[i..], quote as char) + 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            b';' if depth <= 0 => {
+                let statement = &css[start..=i];
+                if statement.trim_start().starts_with('@') {
+                    out.push_str(statement);
+                }
+                i += 1;
+                start = i;
+                depth = 0;
+            }
+            b'{' if depth <= 0 => {
+                let end = block_end(css, i + 1);
+                let prelude = &css[start..i];
+                let at = prelude.trim_start().to_ascii_lowercase();
+                let list = RULE_LIST_AT_RULES.iter().any(|name| {
+                    at.starts_with(name)
+                        && !at[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+                });
+                if end >= css.len() {
+                    // Never closed: the CSSOM closes it at the end.
+                    out.push_str(&css[start..]);
+                    return out;
+                }
+                if list {
+                    out.push_str(prelude);
+                    out.push('{');
+                    out.push_str(&rules_only(&css[i + 1..end]));
+                    out.push('}');
+                } else {
+                    out.push_str(&css[start..=end]);
+                }
+                i = end + 1;
+                start = i;
+                depth = 0;
+            }
+            _ => i += 1,
+        }
+    }
+    // Whitespace between rules is kept; anything else after the last is not a rule.
+    if css[start..].trim().is_empty() {
+        out.push_str(&css[start..]);
+    }
+    out
 }
 
 /// Calls `name` with each font family `css` names in a `font-family` or
@@ -777,6 +873,7 @@ fn is_svg(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::MASK;
     use serde_json::json;
 
     /// A 1×1 PNG.
@@ -1711,6 +1808,59 @@ mod tests {
                 assert!(!text.contains(secret), "{css} -> {text}");
             }
         }
+    }
+
+    #[test]
+    fn what_is_outside_a_cdn_stylesheets_rules_is_left_out() {
+        assert_eq!(
+            rules_only(
+                "api_key=SECRETJ1; .a{color:red} @charset \"utf-8\"; password: hunter2; .b{x:y} trailing SECRETJ2"
+            ),
+            " .a{color:red} @charset \"utf-8\"; .b{x:y}"
+        );
+        // In a list of rules, the same; in a rule's own block, nothing changes.
+        assert_eq!(
+            rules_only("@media (min-width:1px){token=SECRETJ3; .a{b:c}} .d{e:f; g}"),
+            "@media (min-width:1px){ .a{b:c}} .d{e:f; g}"
+        );
+        // A `;` in a string, in parentheses or a block never closed.
+        assert_eq!(rules_only(".a[x=\";\"]{b:c}"), ".a[x=\";\"]{b:c}");
+        assert_eq!(rules_only(".a{b:url(x;y)"), ".a{b:url(x;y)");
+        let href = "https://cdn.test/app.css";
+        let mut r = Redactor::new();
+        let mut page = page_linking(&mut r, href, "");
+        let css = "api_key=SECRETJ1; .a{color:red}";
+        let kept = r
+            .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+            .unwrap();
+        assert_eq!(kept["data"]["payload"]["text"], " .a{color:red}");
+    }
+
+    #[test]
+    fn an_escaped_secret_in_a_cdn_stylesheets_string_is_masked_whole() {
+        let href = "https://cdn.test/app.css";
+        for css in [
+            ".a::after{content:\"\\61 pi_key=SECRETE1\"}",
+            ".a::after{content:\"api_\\\nkey=SECRETE2\"}",
+            ".a::after{content:'pass\\word: hunter2SECRET'}",
+        ] {
+            let mut r = Redactor::new();
+            let mut page = page_linking(&mut r, href, "");
+            let kept = r
+                .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+                .unwrap();
+            let text = kept["data"]["payload"]["text"].as_str().unwrap();
+            assert!(!text.contains("SECRET"), "{css} -> {text}");
+            assert!(text.contains(MASK), "{css} -> {text}");
+        }
+        // An escape that reads as nothing secret is kept as written.
+        let mut r = Redactor::new();
+        let mut page = page_linking(&mut r, href, "");
+        let css = ".fa::before{content:\"\\f00d\"}";
+        let kept = r
+            .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+            .unwrap();
+        assert_eq!(kept["data"]["payload"]["text"], css);
     }
 
     #[test]

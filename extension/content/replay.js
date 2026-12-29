@@ -369,7 +369,7 @@
 
     /** A root rrweb recorded: its stylesheets and adopted ones, as they are now. */
     addRoot(root, id) {
-      if (!root || (id < 0 && root !== document) || this.roots.has(root) || this.roots.size > MAX_STYLE_ROOTS) return;
+      if (!root || (id < 0 && root !== document) || this.roots.has(root) || this.roots.size >= MAX_STYLE_ROOTS) return;
       this.roots.set(root, id);
       for (const sheet of root.styleSheets ?? []) this.note(sheet);
       const adopted = adoptedOf(root);

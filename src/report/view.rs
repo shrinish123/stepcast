@@ -511,8 +511,8 @@ fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
     }
     if packed.too_large > 0 {
         notices.push(format!(
-            "{} too large to replay (a first snapshot over 16 MB); the replay says so where {} and \
-             the screenshots show {}.",
+            "{} too large to replay (a first snapshot of more than about 8 million characters); the \
+             replay says so where {}.",
             if packed.too_large == 1 {
                 "One page was".to_string()
             } else {
@@ -523,7 +523,6 @@ fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
             } else {
                 "they are"
             },
-            if packed.too_large == 1 { "it" } else { "them" },
         ));
     }
     if packed.skipped > 0 {

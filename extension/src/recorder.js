@@ -722,6 +722,8 @@ class Session {
     this.responses = new Map();
     /** The read of the page's assets going on: one at a time, so this worker holds one body at once. */
     this.assetRead = Promise.resolve();
+    /** Stylesheets fetched again that name no font or image (see unseenStyle). */
+    this.plainStyles = new Set();
     /**
      * The assets read and not sent yet, by the token the page put in its
      * replay event in their place (see fillAssets): the page never holds an
@@ -2984,13 +2986,15 @@ export class Recorder {
    */
   async unseenStyle(session, url, wanted) {
     const again = session.assetUrls.has(url);
-    if (again && session.debugger !== 'attached') return null;
+    // Nothing to read in one that names no font or image, or without the debugger.
+    if (again && (session.debugger !== 'attached' || session.plainStyles.has(url))) return null;
     // One at a time, as the debugger's reads are.
     const read = session.assetRead.then(() => (wanted(session) ? fetchStylesheet(url) : null));
     session.assetRead = read.catch(() => null);
     const found = await read;
     if (!found || !wanted(session)) return null;
     const asset = { text: absoluteCss(found.text, found.url) };
+    if (!/url\(|@import|image-set\(/i.test(asset.text)) session.plainStyles.add(url);
     if (again || session.assetUrls.has(found.url)) return { text: asset.text, again: true };
     return this.keepAsset(session, asset, [url, found.url], ASSET_BUDGET_UNITS);
   }

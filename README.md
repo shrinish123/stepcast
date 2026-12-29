@@ -596,8 +596,9 @@ Limits:
   (recording without the debugger, or a page that loaded it before
   recording started) is the one thing stepcast asks a server for itself: the
   extension loads it again from the address the page loaded it from, without
-  cookies or a referrer, from the browser's cache when it can, as the replay
-  is unstyled without it. What the page had loaded before recording started
+  cookies or a referrer, from its cache when it can (the extension's cache is
+  its own, apart from the page's, so the first time is a network request), as
+  the replay is unstyled without it. What the page had loaded before recording started
   is otherwise not there, so the first page shows empty boxes for those
   images and its text in another font; the report's Info pane says so.
   Without the debugger the replay gets its stylesheets but no images or web
@@ -632,10 +633,10 @@ Limits:
   two seconds, when their number of top-level rules or their first or last
   rule changes; a rule changed in the middle with as many rules as before,
   rules changed inside `@media` blocks, and closed shadow roots are not.
-- A page whose first snapshot is over 16 MB of JSON (a DOM of around
-  100,000 nodes, such as a long pull request's files on GitHub) is not
-  replayed: the player says so while that page would show, and the report
-  keeps its screenshots.
+- A page whose first snapshot is more than about 8 million characters of
+  JSON (a DOM of around 100,000 nodes, such as a long pull request's files
+  on GitHub) is not replayed: the player says so while that page would
+  show, and the report keeps its screenshots.
 - Frames from other origins, canvases and video content are not recorded.
 - A replay keeps up to 64 MB a session (an hour or so of a busy page), and a
   report embeds up to 32 MB of it compressed; past either, the report says so

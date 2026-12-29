@@ -362,6 +362,13 @@
       .filter((event) => event?.type === 2 || (event?.type === 5 && event.data?.tag === TOO_LARGE_TAG))
       .map((event) => ({ offset: Number(event.timestamp) - startTime, tooLarge: event.type === 5 }))
       .sort((a, b) => a.offset - b.offset);
+    // What else in the report shows such a page.
+    const shownElsewhere = document.getElementById('video')
+      ? ' The video shows it.'
+      : document.querySelector?.('.shots-stage img')
+        ? ' The screenshots show it.'
+        : '';
+    const TOO_LARGE_LABEL = `This page was too large to replay.${shownElsewhere}`;
     /** Whether the page at `offset` is one too large to record. */
     const tooLargeAt = (offset) => {
       let last = null;
@@ -491,10 +498,12 @@
       if (stopped) {
         stage.dataset.stoppedLabel = `Replay stopped at ${format(stoppedAt - recordingStart)}`;
       } else if (tooLargeAt(offset)) {
-        stage.dataset.stoppedLabel = 'This page was too large to replay. Its steps, screenshots and video show it.';
+        stage.dataset.stoppedLabel = TOO_LARGE_LABEL;
       } else {
         delete stage.dataset.stoppedLabel;
       }
+      // What rrweb shows then is another page: hidden, not dimmed.
+      stage.toggleAttribute?.('data-too-large', !stopped && tooLargeAt(offset));
     };
 
     const playing = () => replayer.isPlaying();

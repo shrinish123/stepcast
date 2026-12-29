@@ -156,8 +156,8 @@ export async function readReplayAsset(request, { body }) {
   }
 }
 
-/** Content types a stylesheet fetched again may have: CSS, or none said. */
-const STYLESHEET_TYPE = /^\s*(text\/css|text\/plain|application\/octet-stream)?\s*(;|$)/i;
+/** The content type a stylesheet fetched again must have, as the page's browser requires of another origin's. */
+const STYLESHEET_TYPE = /^\s*text\/css\s*(;|$)/i;
 
 /**
  * The text of the stylesheet at `url`, fetched again, for one the debugger
