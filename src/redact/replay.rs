@@ -1101,11 +1101,10 @@ impl Redactor {
                 Some(self.typed(&text, typed_secret))
             }
             _ if text.is_empty() => Some(text),
-            // An SVG shape's numbers draw it: a run of them read as text
-            // (`229.232 0 0 229.232`) was masked, which broke the drawing.
-            (Tag::Shape | Tag::Graphic, _) if is_geometry(name, &text) => {
-                Some(self.cards_in_geometry_masked(text))
-            }
+            // An SVG shape's geometry draws it, and is kept as drawn (see
+            // is_geometry): a run of its numbers read as text (`229.232 0 0
+            // 229.232`) was masked, which broke the drawing.
+            (Tag::Shape | Tag::Graphic, _) if is_geometry(name, &text) => Some(text),
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
             // Nothing a masked element's style names lets anything through.
@@ -2053,41 +2052,9 @@ const SVG_SHAPES: [&str; 26] = [
     "textpath",
 ];
 
-impl Redactor {
-    /// SVG geometry ([`is_geometry`]) with any card number in it masked,
-    /// found as everywhere else but that `.` joins no digits (a fraction is
-    /// a number of its own) and its groups are of 3 digits or more, the
-    /// rest as drawn.
-    fn cards_in_geometry_masked(&mut self, text: String) -> String {
-        // A card's digits come in groups of 3 or more (4-4-4-4, 4-6-5): a
-        // run of short numbers (`30 40 40 50 50 60 60`) is a drawing.
-        let spans: Vec<_> = super::text::card_spans_without_dots(&text)
-            .into_iter()
-            .filter(|span| {
-                text[span.clone()]
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|group| !group.is_empty())
-                    .all(|group| group.len() >= 3)
-            })
-            .collect();
-        if spans.is_empty() {
-            return text;
-        }
-        let mut out = String::with_capacity(text.len());
-        let mut last = 0;
-        for span in spans {
-            out.push_str(&text[last..span.start]);
-            out.push_str(&self.mask(&text[span.clone()]));
-            last = span.end;
-        }
-        out.push_str(&text[last..]);
-        out
-    }
-}
-
 /// SVG attributes that hold only numbers and the letters of path commands
 /// or transforms, by lowercase name.
-const GEOMETRY_ATTRIBUTES: [&str; 8] = [
+const GEOMETRY_ATTRIBUTES: [&str; 37] = [
     "d",
     "points",
     "viewbox",
@@ -2095,19 +2062,51 @@ const GEOMETRY_ATTRIBUTES: [&str; 8] = [
     "gradienttransform",
     "patterntransform",
     "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-width",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "dx",
+    "dy",
+    "cx",
+    "cy",
+    "fx",
+    "fy",
+    "r",
+    "rx",
+    "ry",
+    "width",
+    "height",
+    "offset",
+    "pathlength",
+    "rotate",
+    "refx",
+    "refy",
     "values",
+    "keytimes",
+    "keysplines",
+    "from",
+    "to",
+    "by",
 ];
 
-/// Whether `text`, the attribute `name`'s value, is geometry and nothing
-/// else: numbers, separators and path commands (`M`, `c`, `z`, ...), or
-/// transform functions (`matrix(…)`, `rotate(…)`), with no run of 13 digits
-/// or more outside a fraction, which no drawing needs and a card number is.
-/// Anything else in such an attribute gets the text pass, as before.
+/// Whether `text`, the attribute `name` of an SVG shape, is geometry and
+/// nothing else: numbers, separators, percentages, path commands (`M`,
+/// `c`, `z`, ...) or transform functions (`matrix(…)`, `rotate(…)`). Such
+/// a value draws, and is kept as drawn, without the text pass: reading
+/// patterns in drawing data (a card number's digits, a token's shape) will
+/// always find one in some icon and break it, and secrets do not live in
+/// path data. Anything else in such an attribute gets the text pass, as
+/// before; so does an SVG's text (`<text>`, `<title>`, `<desc>`).
 fn is_geometry(name: &str, text: &str) -> bool {
     if !GEOMETRY_ATTRIBUTES.contains(&name) || text.len() > 1 << 20 {
         return false;
     }
-    let plain = if name.ends_with("transform") {
+    let plain = if name.ends_with("transform") || matches!(name, "values" | "from" | "to" | "by") {
         let mut plain = text.to_string();
         for function in ["matrix", "translate", "scale", "rotate", "skewX", "skewY"] {
             plain = plain.replace(function, " ");
@@ -2116,33 +2115,12 @@ fn is_geometry(name: &str, text: &str) -> bool {
     } else {
         std::borrow::Cow::Borrowed(text)
     };
-    let allowed = |c: char| {
+    plain.chars().all(|c| {
         c.is_ascii_digit()
             || c.is_ascii_whitespace()
-            || matches!(c, ',' | '.' | '+' | '-' | 'e' | 'E' | '(' | ')' | ';')
+            || matches!(c, ',' | '.' | '+' | '-' | 'e' | 'E' | '(' | ')' | ';' | '%')
             || "MmLlHhVvCcSsQqTtAaZz".contains(c)
-    };
-    if !plain.chars().all(allowed) {
-        return false;
-    }
-    // The longest run of digits that is not a fraction's.
-    let bytes = plain.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let fraction = start > 0 && bytes[start - 1] == b'.';
-            if !fraction && i - start >= 13 {
-                return false;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    true
+    })
 }
 
 fn is_event_handler(lower: &str) -> bool {
@@ -2188,54 +2166,10 @@ mod tests {
 
     #[test]
     fn svg_geometry_is_kept_as_drawn() {
-        // Each of these drew an icon; the first had `[redacted]` put in its
-        // path, and Chrome refused the path ("Expected number").
-        let kept = [
-            (
-                "d",
-                "M512 0C229.232 0 0 229.232 0 512c0 282.784 229.232 512 512 512 282.784 0 512-229.216 512-512C1024 229.232 794.784 0 512 0z",
-            ),
-            (
-                "d",
-                "M19.43 12.98c.04-.32.07-.64.07-.98 0-.34-.03-.66-.07-.98l2.11-1.65z",
-            ),
-            ("d", "M0.70710678118654752 1.4142135623730951L3 4"),
-            ("points", "12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02"),
-            (
-                "transform",
-                "matrix(0.70710678 0.70710678 -0.70710678 0.70710678 12 -4.97) rotate(45 12 12)",
-            ),
-            ("viewBox", "0 0 1024 1024"),
-            // YouTube's search icon and dev.to's: digit runs that a card
-            // number never starts with.
-            ("d", "M11 4a7 7 0 110 14 7 7 0 010-14Z"),
-            (
-                "d",
-                "M20.87 20.17l-5.59-5.59C16.35 13.35 17 11.75 17 10c0-3.87-3.13-7-7-7s-7 3.13-7 7 3.13 7 7 7c1.75 0 3.35-.65 4.58-1.71l5.59 5.59.7-.71zM10 16c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6z",
-            ),
-            ("points", "0 0 100 0 100 100 0 100 50 50"),
-            ("points", "10 10 20 20 30 30 40 40 50 50 60 60"),
-            ("points", "0 40 40 40 40 80 80 80 80 120 120 120 120 160"),
-            ("d", "M0 0 0 0 0 0 0 0 0 0 0 0 0z"),
-            ("d", "M10 20 30 40 50 60 70 80z"),
-            ("d", "M1 2 3 4 5 6 7 8 9 1 2 3 4 5z"),
-            ("values", "0;1;0;1;0;1;0;1;0;1;0;1;0"),
-            ("stroke-dasharray", "4 4 4 4 4 4 4 4 4 4 4 4 4 4"),
-        ];
-        // Not geometry, or a card number in it: masked, as on main.
-        let redacted = [
-            ("d", "M4111111111111111 0"),
-            ("d", "M5555555555554444z"),
-            ("d", "M4111 1111 1111 1111"),
-            ("d", "M 4111-1111-1111-1111"),
-            ("d", "M 3782 822463 10005"),
-            ("values", "4111 1111 1111 1111"),
-            ("viewBox", "4111 1111 1111 1111"),
-            ("d", "api_key=Zx81Kq0Pw2SECRET"),
-            ("transform", "token=Zx81Kq0Pw2SECRET"),
-        ];
         let attributes_of = |tag: &str, name: &str, value: &str| {
             let mut r = Redactor::new();
+            // A secret seen before, as a session's typed password is.
+            let _ = r.redact_text("password=hunter22");
             let mut page = ReplayPage::new();
             let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
                 {"type": 2, "id": 2, "tagName": "svg", "isSVG": true, "attributes": {}, "childNodes": [
@@ -2248,61 +2182,64 @@ mod tests {
                 .unwrap_or_default()
                 .to_string()
         };
-        let attributes = |name: &str, value: &str| attributes_of("path", name, value);
-        for (name, value) in kept {
-            assert_eq!(attributes(name, value), value);
-        }
-        for (name, value) in redacted {
-            let out = attributes(name, value);
-            assert_ne!(out, value, "{name}={value}");
-        }
-        // At least as strict as main, which ran the text pass on each: a
-        // card it masked is masked, however its groups are apart, but for
-        // a `.` (a fraction is a number of its own, and stays).
-        for value in [
-            "M4111  1111 1111 1111",
-            "M4111\t1111\t1111\t1111",
-            "M4111\n1111\n1111\n1111",
-            "M4111 1111,1111 1111",
-            "M4111 -1111 1111 1111",
-            "M4111+1111+1111+1111",
-            "M 1.5 4111 1111 1111 1111",
-            "M1.4111 1111 1111 1111",
-            "M4111 1111 1111 1111.5",
-            "M4111 1111 1111 1111L2 2",
-            "M 9 4111 1111 1111 1111",
-            "M 0 0 4111 1111 1111 1111",
-            "M4111,1111,1111,1111",
+        // Drawing data is kept byte for byte, whatever its numbers look like:
+        // main put `[redacted]` into the first (Chrome then refused the path),
+        // and an earlier card check here broke YouTube's search icon.
+        for (tag, name, value) in [
+            (
+                "path",
+                "d",
+                "M512 0C229.232 0 0 229.232 0 512c0 282.784 229.232 512 512 512 282.784 0 512-229.216 512-512C1024 229.232 794.784 0 512 0z",
+            ),
+            ("path", "d", "M11 4a7 7 0 110 14 7 7 0 010-14Z"),
+            (
+                "path",
+                "d",
+                "M20.87 20.17l-5.59-5.59C16.35 13.35 17 11.75 17 10c0-3.87-3.13-7-7-7s-7 3.13-7 7 3.13 7 7 7c1.75 0 3.35-.65 4.58-1.71l5.59 5.59.7-.71zM10 16c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6z",
+            ),
+            ("path", "d", "M0.70710678118654752 1.4142135623730951L3 4"),
+            ("path", "d", "M0 0 0 0 0 0 0 0 0 0 0 0 0z"),
+            ("path", "d", "M10 20 30 40 50 60 70 80z"),
+            ("path", "d", "M100 200 300 400 500 600 700z"),
+            ("path", "d", "M1 2 3 4 5 6 7 8 9 1 2 3 4 5z"),
+            ("path", "d", "M4111 1111 1111 1111"),
+            ("polygon", "points", "0 0 100 0 100 100 0 100 50 50"),
+            ("polygon", "points", "200 10 250 190 160 210"),
+            ("polygon", "points", "10 10 20 20 30 30 40 40 50 50 60 60"),
+            (
+                "polyline",
+                "points",
+                "0 40 40 40 40 80 80 80 80 120 120 120 120 160",
+            ),
+            (
+                "g",
+                "transform",
+                "matrix(0.70710678 0.70710678 -0.70710678 0.70710678 12 -4.97) rotate(45 12 12)",
+            ),
+            ("svg", "viewBox", "0 0 1024 1024"),
+            ("rect", "width", "100%"),
+            ("circle", "r", "4.5"),
+            ("animate", "values", "0;1;0;1;0;1;0;1;0;1;0;1;0"),
+            ("animatetransform", "values", "0 12 12;360 12 12"),
+            ("animate", "keySplines", "0.4 0 0.2 1;0.4 0 0.2 1"),
+            ("animate", "keyTimes", "0;0.5;1"),
+            ("animate", "from", "M0 0L10 10"),
+            ("path", "stroke-dasharray", "4 4 4 4 4 4 4 4 4 4 4 4 4 4"),
         ] {
-            let main = Redactor::new().redact_text(value);
-            let out = attributes("d", value);
-            if main != value {
-                assert!(
-                    out.contains(MASK) && !out.contains("4111"),
-                    "{value:?} -> {out:?} (main: {main:?})"
-                );
-            }
+            assert_eq!(attributes_of(tag, name, value), value, "{tag} {name}");
         }
-        // Only the card is masked, not the numbers before it.
-        assert_eq!(
-            attributes("d", "M 0 0 4111 1111 1111 1111"),
-            format!("M 0 0 {MASK}")
-        );
-        // Only the card is masked: the drawing around it is kept.
-        assert_eq!(
-            attributes("d", "M2 3L4111 1111 1111 1111 9.5 1z"),
-            format!("M2 3L{MASK} 9.5 1z")
-        );
-        // On an element that is not an SVG shape, as on main: the text pass.
-        assert_ne!(
-            attributes_of("div", "values", "0 0 1024 1024 4111 1111 1111 1111"),
-            "0 0 1024 1024 4111 1111 1111 1111"
-        );
-        assert_ne!(
-            attributes_of("input", "d", "4111 1111 1111 1111"),
-            "4111 1111 1111 1111"
-        );
-        assert_eq!(attributes_of("animate", "values", "0;229.232;0"), "0;229.232;0");
+        // Anything but geometry in such an attribute gets the text pass, as
+        // before; so do the same attributes on an element that is no SVG shape.
+        for (tag, name, value) in [
+            ("path", "d", "api_key=Zx81Kq0Pw2SECRET"),
+            ("g", "transform", "token=Zx81Kq0Pw2SECRET"),
+            ("path", "d", "hunter22"),
+            ("div", "values", "4111 1111 1111 1111"),
+            ("input", "d", "4111 1111 1111 1111"),
+            ("path", "data-card", "4111 1111 1111 1111"),
+        ] {
+            assert_ne!(attributes_of(tag, name, value), value, "{tag} {name}={value}");
+        }
     }
 
     impl Redactor {

@@ -698,6 +698,13 @@ Limits:
   JSON (a DOM of around 100,000 nodes, such as a long pull request's files
   on GitHub) is not replayed: the player says so while that page would
   show, and the report keeps its screenshots.
+- An SVG drawing's geometry (`d`, `points`, `transform`, `viewBox`, `x`,
+  `width`, `r` and the like, and animations' `values`, `keyTimes`, `from`,
+  `to`) is kept as drawn when it holds only numbers and drawing commands,
+  without the text redaction: patterns read in drawing data would break
+  icons, and a card number written as path data would be kept. An SVG's
+  text (`<text>`, `<title>`, `<desc>`) and its other attributes are redacted
+  as before.
 - Frames from other origins, canvases and video content are not recorded.
 - A replay keeps up to 64 MB a session (an hour or so of a busy page), and a
   report embeds up to 32 MB of it compressed; past either, the report says so
