@@ -49,6 +49,31 @@ pub(super) fn public_address_spans(text: &str) -> Vec<Range<usize>> {
     spans
 }
 
+/// Where the public addresses in the `for=` values of a `Forwarded` header
+/// are (`for=[redacted];proto=https;by=10.1.2.3`): `by=` names a proxy and
+/// `host=` the server, so only `for=` is read.
+pub(super) fn forwarded_for_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for part in text.split([',', ';']) {
+        let trimmed = part.trim_start();
+        let offset = at + (part.len() - trimmed.len());
+        at += part.len() + 1;
+        let Some((name, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("for") {
+            let start = offset + name.len() + 1;
+            spans.extend(
+                public_address_spans(value)
+                    .into_iter()
+                    .map(|s| s.start + start..s.end + start),
+            );
+        }
+    }
+    spans
+}
+
 /// Whether `text` holds a public IP address ([`public_address_spans`]).
 pub(super) fn holds_public_address(text: &str) -> bool {
     // An address has a `.` or a `:` and at least seven bytes: `1.2.3.4`.
@@ -118,6 +143,14 @@ mod tests {
             .into_iter()
             .map(|span| &text[span])
             .collect()
+    }
+
+    #[test]
+    fn forwarded_names_the_client_in_for() {
+        let text =
+            r#"for="[2401:4900:1c2a:8f3e::12]:80";by=49.36.17.9, For=49.36.17.201;host=1.2.3.4.nip.io"#;
+        let found: Vec<&str> = forwarded_for_spans(text).into_iter().map(|s| &text[s]).collect();
+        assert_eq!(found, ["2401:4900:1c2a:8f3e::12", "49.36.17.201"]);
     }
 
     #[test]

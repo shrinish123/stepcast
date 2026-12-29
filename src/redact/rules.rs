@@ -13,7 +13,7 @@
 //!   under `vid`, and public IP addresses under `ip`, `client_ip` and the
 //!   like ([`may_hold_shaped_secret`]).
 //! - Headers that pass on the address of the machine (`X-Forwarded-For`,
-//!   `X-Client-IP`, `Forwarded`, `Via`) have its public addresses masked
+//!   `X-Client-IP`, `Forwarded: for=…`) have its public addresses masked
 //!   ([`is_address_header`]); private and local ones are kept.
 //! - Facts about a secret are kept: its type, length, strength, policy, mode,
 //!   name, URL or expiry (`passwordStrength`, `secretName`, `token_expires_at`).
@@ -474,7 +474,9 @@ pub fn may_hold_shaped_secret(name: &str) -> bool {
 
 /// Keys, normalized, whose values are the IP address of someone's machine:
 /// `ip`, `client_ip`, `userIp`, `remote_addr`, `ip_address`, `x-forwarded-for`.
-/// Their values are masked only when they hold a public address.
+/// Their values are masked only when they hold a public address. Not the
+/// addresses of servers: Chrome's `remoteIPAddress` (the "Remote address" a
+/// report shows), `server_ip`, `hostIp`, `peerIp`.
 fn is_address_key(key: &str) -> bool {
     const ENDINGS: [&str; 22] = [
         "clientip",
@@ -500,18 +502,60 @@ fn is_address_key(key: &str) -> bool {
         "clientaddress",
         "proxyorigin",
     ];
-    matches!(key, "ip" | "xip" | "myip") || ENDINGS.iter().any(|ending| key.ends_with(ending))
+    let server = key == "remoteipaddress"
+        || ["server", "host", "peer"]
+            .iter()
+            .any(|part| key.starts_with(part));
+    !server && (matches!(key, "ip" | "xip" | "myip") || ENDINGS.iter().any(|ending| key.ends_with(ending)))
+}
+
+/// Whether `name` is a key whose values are a machine's IP address
+/// ([`is_address_key`]).
+pub fn is_address_key_name(name: &str) -> bool {
+    is_address_key(&normalize(name))
+}
+
+/// Address keys, normalized, that name the person's own machine (`client_ip`,
+/// `userIp`, `X-Real-IP`, `X-Forwarded-For`): an address masked under one is
+/// remembered, and masked wherever it comes back. Under the others (`ip`,
+/// `remote_addr`, `originIp`) it may be any machine's, and is masked only
+/// there.
+fn is_client_address_key(key: &str) -> bool {
+    const ENDINGS: [&str; 13] = [
+        "connectingipv6",
+        "clientip",
+        "clientipaddress",
+        "clientaddr",
+        "clientaddress",
+        "userip",
+        "useripaddress",
+        "realip",
+        "visitorip",
+        "viewerip",
+        "publicip",
+        "connectingip",
+        "forwardedfor",
+    ];
+    is_address_key(key)
+        && (key == "myip" || key.ends_with("originatingip") || ENDINGS.iter().any(|e| key.ends_with(e)))
 }
 
 /// Headers that pass on the address of the machine a request came from, as
-/// proxies and CDNs add them: `X-Forwarded-For`, `X-Real-IP`, `X-Client-IP`,
-/// `True-Client-IP`, `CF-Connecting-IP`, `Forwarded`, `X-Proxy-Origin`,
-/// `X-Originating-IP`, `X-Cluster-Client-IP`, `Via` (whose hops may be
-/// addresses). Their public addresses are masked ([`address`]), the rest of
-/// the value is kept.
+/// proxies and CDNs add them: `X-Forwarded-For`, `Forwarded` (its `for=`
+/// values), `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+/// `X-Proxy-Origin`, `X-Originating-IP`, `X-Cluster-Client-IP`. Their public
+/// addresses are masked ([`address`]), the rest of the value is kept.
 pub fn is_address_header(name: &str) -> bool {
     let key = normalize(name);
-    is_address_key(&key) || key.contains("forwarded") || key == "via"
+    is_address_key(&key) || key == "forwarded"
+}
+
+/// Whether an address masked in the header `name` is the person's own and
+/// so remembered ([`is_client_address_key`]); `Forwarded` names the client
+/// in `for=`.
+pub fn remembers_address_header(name: &str) -> bool {
+    let key = normalize(name);
+    is_client_address_key(&key) || key == "forwarded"
 }
 
 /// Whether `value` is a secret of the shape its key may hold ([`may_hold_shaped_secret`]).
@@ -740,7 +784,7 @@ pub fn recall_for(name: &str) -> Recall {
 fn recall_for_normalized(key: &str) -> Recall {
     const PASSWORD_LIKE: [&str; 6] = ["password", "passwd", "passphrase", "secret", "pwd", "mnemonic"];
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
-    if key.contains("signature") || key == "sig" {
+    if key.contains("signature") || key == "sig" || (is_address_key(key) && !is_client_address_key(key)) {
         Recall::Never
     } else if PASSWORD_LIKE.iter().any(|part| key.contains(part)) || is_password_suffix(base) {
         Recall::IfPasswordLike
