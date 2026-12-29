@@ -13,8 +13,10 @@
 // - `overlay`: the frame is in the page when the recording starts (a Limited
 //   start), leaves after 2 s, then comes and goes five times between clicks.
 //   The debugger must be back within REATTACH_WITHIN_MS of each leave, the
-//   video must start once it is first back and run to the end, and the
-//   report must say when the video starts and why.
+//   video must start once it is first back and run to the end, the page
+//   must keep its size (the debugging banner is kept up, even through a 6 s
+//   stay of the frame), and the report must say when the video starts and
+//   why.
 // - `stays`: the frame never leaves. The recording goes on without the
 //   debugger, and the report says the video did not record, and why.
 // - `plain`: no frame at all. The debugger stays throughout and the video

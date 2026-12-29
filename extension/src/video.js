@@ -38,7 +38,11 @@
 //   picture, and goes on when the recorder gets the debugger back; one not
 //   back within RESUME_WINDOW_MS stops, with the reason. One that would
 //   start that way starts when the recorder gets the debugger back (its
-//   `later` option), and the host hears of it only then.
+//   `later` option), and the host hears of it only then. One whose debugger
+//   is cut off while it starts waits for it as well: until its first frame,
+//   within the start's time, or, once that came, paused as above; one
+//   whose start then fails is started again later as a new one in the
+//   document (Recording.docId), never told to the host twice.
 //
 // What survives what: the document keeps encoding if the worker is
 // suspended, but the worker cannot be suspended while it records (the host

@@ -357,7 +357,7 @@ Chrome refuses stepcast the debugger while it is there. A second test
 extension, `bench/fixtures/frame-extension`, puts its frame into the page
 and takes it out when the page asks. It records with `--video` three times:
 with the frame in at the start and then coming and going five times (the
-debugger must be back within a second of each leave, and the video start
-once it is first back), with the frame never leaving (no video, and the
+debugger must be back within a second of each leave, the video start once
+it is first back, and the page keep its size), with the frame never leaving (no video, and the
 report says why), and with no frame (as before). It prints one JSON line a
 run and exits non-zero when a check fails.
