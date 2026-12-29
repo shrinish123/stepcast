@@ -251,3 +251,17 @@ test('polling one URL with one record far behind keeps each poll once', () => {
   clock.advance(VERDICT_MS);
   assert.equal(starts().length, 20);
 });
+
+test("a WebSocket's opening the early log sees once both record is left to the debugger, which reports the socket; one from before the joining is kept", () => {
+  const { pairs, sent } = setup();
+  const socket = (id) => ({ ...start(id, 'wss://a.test/live'), params: { ...start(id, 'wss://a.test/live').params, type: 'WebSocket' } });
+  pairs.add(EARLY, socket('w1'));
+  pairs.add(EARLY, { type: 'cdp', method: 'Network.responseReceived', params: { requestId: 'w1', response: { status: 101 } } });
+  pairs.add(DEBUGGER, { type: 'cdp', method: 'Network.webSocketCreated', params: { requestId: 'd1', url: 'wss://a.test/live' } });
+  assert.deepEqual(
+    sent.map((m) => `${m.params.requestId} ${m.method}`),
+    ['d1 Network.webSocketCreated'],
+  );
+  pairs.add(EARLY, socket('w0'), true);
+  assert.equal(sent.filter((m) => m.params.requestId === 'w0').length, 0, 'held as any start');
+});

@@ -63,6 +63,8 @@ function unseenByWebRequest(message) {
 }
 
 /** Whether a message ends its request. */
+/** Whether `message` starts a WebSocket's opening (webRequest's type `websocket`). */
+const isSocketStart = (message) => message.method === 'Network.requestWillBeSent' && message.params?.type === 'WebSocket';
 const ends = (message) => message.method === 'Network.loadingFinished' || message.method === 'Network.loadingFailed';
 
 /**
@@ -124,6 +126,13 @@ export class RequestPairs {
     }
     // The verdict of a debugger's copy for the copy set aside with it.
     if (record === DEBUGGER && request.pairedWith?.aside) this.verdict(request, message);
+    // A WebSocket's opening the debugger reports as a socket of its own
+    // (Network.webSocketCreated), never as a start to pair: once both
+    // record, the early log's copy would be a second row of it.
+    if (record === EARLY && !before && !request.sent && !request.start && isSocketStart(message)) {
+      this.drop(request);
+      return;
+    }
     if (message.method === 'Network.requestWillBeSent') {
       // A start while one waits (a redirect's next hop came first): the one
       // waiting goes on before anything is paired, so a hop only this record

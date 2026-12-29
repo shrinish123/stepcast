@@ -397,7 +397,7 @@
     const span = Math.max(totalTime + lead, 1);
     // The steps' rows, and the problems the report lists in the panel for
     // their marks (failed requests and console errors are not steps).
-    const rows = Array.from(document.querySelectorAll('.timeline li[data-at], .replay-problems > li[data-at]'), (row) => ({
+    const rows = Array.from(document.querySelectorAll('.timeline li[data-at]:not(.event), .replay-problems > li[data-at]'), (row) => ({
       row,
       offset: toReplay(Number(row.dataset.at)),
     })).filter(({ offset }) => Number.isFinite(offset));

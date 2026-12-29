@@ -22,15 +22,15 @@ struct Pinned {
 
 /// As they were when the protocol was last raised.
 const PINNED: Pinned = Pinned {
-    fixture: 168304680715499473,
+    fixture: 0,
     page_messages: PAGE_MESSAGES,
 };
-const PAGE_MESSAGES: u64 = 15252158119587105411;
+const PAGE_MESSAGES: u64 = 9472213268236852391;
 
 /// Each protocol with the manifest version it was first released in, the
 /// latest last: a new protocol gets a row with a new version, as only a new
 /// version makes Chrome replace a stale worker without a click.
-const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7"), (9, "0.1.8"), (10, "0.1.9")];
+const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7"), (9, "0.1.8"), (10, "0.1.9"), (11, "0.1.10")];
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -425,4 +425,22 @@ fn the_popup_says_the_sizes_the_host_keeps() {
     ] {
         assert!(POPUP_JS.lines().any(|l| l.trim() == line), "{line} in popup.js");
     }
+}
+
+/// The extension sends as many WebSocket messages of a socket as a report
+/// keeps (MAX_FRAMES in extension/src/websocket-frames.js).
+#[test]
+fn the_extension_sends_as_many_socket_messages_as_a_report_keeps() {
+    let js = include_str!("../extension/src/websocket-frames.js");
+    let line = js
+        .lines()
+        .find(|line| line.starts_with("export const MAX_FRAMES = "))
+        .expect("MAX_FRAMES in websocket-frames.js");
+    let value: usize = line
+        .trim_start_matches("export const MAX_FRAMES = ")
+        .trim_end_matches(';')
+        .replace('_', "")
+        .parse()
+        .expect("MAX_FRAMES is a number");
+    assert_eq!(value, stepcast::report::model::MAX_MESSAGES);
 }

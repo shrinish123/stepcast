@@ -24,6 +24,7 @@ use std::fmt::Write;
 const MAX_STEPS: usize = 50;
 const MAX_ERRORS: usize = 20;
 const MAX_REQUESTS: usize = 20;
+const MAX_EVENTS: usize = 20;
 const MAX_NOTES: usize = 50;
 /// Characters of a message, a note or an address, on one line.
 const MAX_LINE: usize = 300;
@@ -74,6 +75,7 @@ pub fn brief(rec: &Recording, session: Option<&str>) -> String {
     steps(&mut out, rec);
     errors(&mut out, rec);
     requests(&mut out, rec);
+    events(&mut out, rec);
     notes(&mut out, rec);
 
     if let Some(session) = session {
@@ -113,8 +115,11 @@ fn tab_mark(rec: &Recording, tab: u32) -> String {
 fn steps(out: &mut String, rec: &Recording) {
     // Each tab's own page, which its page changes are named against.
     let mut pages: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+    // Each line with its step's number, as the report numbers them, and the
+    // identical steps it stands for.
+    let mut number = 0;
     let mut lines = Vec::new();
-    for (index, entry) in rec.timeline.iter().enumerate() {
+    for (index, (entry, repeats)) in rec.timeline.iter().zip(rec.repeat_counts()).enumerate() {
         let tab = rec.entry_tab(index);
         let page = pages.entry(tab).or_insert_with(|| {
             if tab == crate::protocol::FIRST_TAB {
@@ -160,7 +165,10 @@ fn steps(out: &mut String, rec: &Recording) {
                 if !url.is_empty() {
                     *page = url;
                 }
-                lines.push(format!("{}{text}", tab_mark(rec, tab)));
+                number += 1;
+                if repeats > 0 {
+                    lines.push((number, format!("{}{text}", tab_mark(rec, tab)), repeats));
+                }
             }
             Entry::Navigation { url, .. } => *page = url,
             _ => {}
@@ -170,19 +178,57 @@ fn steps(out: &mut String, rec: &Recording) {
         return;
     }
     let _ = writeln!(out, "\n## Steps\n");
-    for (i, line) in lines.iter().take(MAX_STEPS).enumerate() {
-        let _ = writeln!(out, "{}. {line}", i + 1);
+    for (number, line, repeats) in lines.iter().take(MAX_STEPS) {
+        let _ = if *repeats > 1 {
+            let last = number + repeats - 1;
+            writeln!(out, "{number}–{last}. {line} ({} times)", count(*repeats))
+        } else {
+            writeln!(out, "{number}. {line}")
+        };
     }
+    let hidden: usize = lines.iter().skip(MAX_STEPS).map(|(.., repeats)| *repeats).sum();
     // Notes past the timeline's cap are counted there too; they are not steps.
     let omitted = rec
         .totals
         .timeline_omitted
         .saturating_sub(rec.totals.notes_omitted);
+    more(out, hidden + omitted, "step", "steps");
+}
+
+/// The page's own named events.
+fn events(out: &mut String, rec: &Recording) {
+    let events = || {
+        rec.timeline.iter().filter_map(|entry| match entry {
+            Entry::Event {
+                at,
+                name,
+                data,
+                target,
+            } => Some((*at, name, data, target)),
+            _ => None,
+        })
+    };
+    if events().next().is_none() {
+        return;
+    }
+    let _ = writeln!(out, "\n## Page events\n");
+    for (at, name, data, target) in events().take(MAX_EVENTS) {
+        let mut line = format!("{name} {data}");
+        if let Some(target) = target {
+            line = format!("(from {} {}) {line}", target.label(), target.origin);
+        }
+        let _ = writeln!(
+            out,
+            "- {} {}",
+            relative(at, rec.started_at),
+            plain(line.trim_end(), MAX_LINE)
+        );
+    }
     more(
         out,
-        lines.len().saturating_sub(MAX_STEPS) + omitted,
-        "step",
-        "steps",
+        events().count().saturating_sub(MAX_EVENTS),
+        "event",
+        "events",
     );
 }
 
@@ -686,6 +732,34 @@ mod tests {
         assert!(
             !brief.contains("Response:"),
             "an empty body says nothing: {brief}"
+        );
+    }
+
+    #[test]
+    fn repeated_steps_are_one_line_and_page_events_are_listed() {
+        let click = |t: f64, ordinal| {
+            let element = Element {
+                ordinal,
+                ..Element::default()
+            };
+            step(t, StepKind::Click, element, None)
+        };
+        let mut records: Vec<Record> = (1..=5).map(|i| click(f64::from(i), 1)).collect();
+        records.push(click(5.5, 2));
+        records.push(cdp(
+            6.0,
+            "Runtime.consoleAPICalled",
+            json!({"type": "log", "stepcast": {"custom": "event"},
+                "args": [{"type": "string", "value": "checkout"}, {"type": "string", "value": "{}"}]}),
+        ));
+        records.insert(0, start());
+        let text = brief(&rec(&records), None);
+        // The report's own step numbers.
+        assert!(text.contains("\n1–5. Clicked"), "{text}");
+        assert!(text.contains(" (5 times)\n6. Clicked"), "{text}");
+        assert!(
+            text.contains("## Page events") && text.contains(" checkout {}"),
+            "{text}"
         );
     }
 

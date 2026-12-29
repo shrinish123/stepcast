@@ -6,7 +6,9 @@
 //! missing when one is.
 
 use super::har;
-use super::model::{ConsoleMessage, ConsoleSource, Entry, Recording, Request, ResponseBody, Target};
+use super::model::{
+    ConsoleMessage, ConsoleSource, Entry, MessageKind, Recording, Request, ResponseBody, Target, socket_note,
+};
 use super::view::{describe_step, status_label};
 use crate::protocol::{Millis, Navigation};
 use base64::Engine;
@@ -201,7 +203,11 @@ fn console_events(rec: &Recording) -> Vec<Value> {
                     "text": format!("{} {} {}", r.method, status_label(r), r.url),
                 })
             }
-            Entry::Note { .. } | Entry::Screenshot { .. } | Entry::ConsoleError { .. } => continue,
+            // A page's own event is among the messages already.
+            Entry::Note { .. }
+            | Entry::Event { .. }
+            | Entry::Screenshot { .. }
+            | Entry::ConsoleError { .. } => continue,
         };
         if rec.has_tabs() {
             event["tab"] = rec.entry_tab(i).into();
@@ -245,6 +251,8 @@ fn network_row(rec: &Recording, index: usize, r: &Request, start: Millis) -> Val
         _ if r.canceled => "canceled",
         (Some(_), _) => "failed",
         (None, Some(_)) => "ok",
+        // A socket open at the stop, its answer unknown (open before the recording).
+        (None, None) if r.is_open_socket() => "open",
         (None, None) => "pending",
     };
     json!({
@@ -266,7 +274,29 @@ fn network_row(rec: &Recording, index: usize, r: &Request, start: Millis) -> Val
         "bodyCut": r.detail.as_ref().is_some_and(|d| d.body_cut),
         "responseNote": response_note(rec, r),
         "timingNote": timing_note(r),
+        "ws": socket_row(r, start),
     })
+}
+
+/// What the Messages tab of a WebSocket shows beside the messages its HAR
+/// entry has (`_webSocketMessages`): the recording's start, to place them
+/// (`t0`, ms since the epoch), the frame errors, and why messages are
+/// missing (`note`). `None` for other requests.
+fn socket_row(r: &Request, start: Millis) -> Option<Value> {
+    let detail = r.detail.as_ref()?;
+    let socket = detail.socket.as_deref()?;
+    let errors: Vec<Value> = socket
+        .messages
+        .iter()
+        .filter(|m| m.kind == MessageKind::Error)
+        .map(|m| json!({"at": ms(m.at, start), "text": m.data}))
+        .collect();
+    Some(json!({
+        "t0": start,
+        "errors": errors,
+        "note": socket_note(detail),
+        "before": socket.opened_before,
+    }))
 }
 
 /// Why the response body is not in the report, or `None` when it is.
@@ -373,6 +403,7 @@ fn console_row(
         "source": match m.source {
             ConsoleSource::Page => "page",
             ConsoleSource::Exception => "exception",
+            ConsoleSource::Custom => "custom",
             ConsoleSource::Browser => "browser",
             ConsoleSource::Network => "network",
         },

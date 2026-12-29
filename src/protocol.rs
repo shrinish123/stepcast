@@ -51,12 +51,19 @@ pub type RequestId = u64;
 /// `title` and `description` of `stop`; 9 added `testidAttr` to a step's
 /// element, the attribute its test id came from (`data-testid` or
 /// `data-test`), and the `classify` request with its `classified` answer,
-/// which say which field values a screenshot covers; 10 added following the
-/// tabs a recorded tab opens: `follow` in `start`, the `tab-open`,
-/// `tab-close` and `tab-skipped` messages, the messages of a followed tab
-/// sent under its scoped session name (see [`scoped_session`]), and
-/// `switch` steps.
-pub const PROTOCOL: u32 = 10;
+/// which say which field values a screenshot covers; 10 added the
+/// `custom` reports of the page's own logs and events (which the extension
+/// sends on as `Runtime.consoleAPICalled` events marked `stepcast.custom`),
+/// the `posts` question their content script asks, and `ordinal` to a
+/// step's element; 11 added following the tabs a recorded tab opens:
+/// `follow` in `start`, the `tab-open`, `tab-close` and `tab-skipped`
+/// messages, the messages of a followed tab sent under its scoped session
+/// name (see [`scoped_session`]), and `switch` steps.
+pub const PROTOCOL: u32 = 11;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 /// The most values a [`FromExtension::Classify`] is answered for, and the
 /// longest value, in characters, read: past them a value is masked. The
@@ -95,7 +102,7 @@ fn is_false(flag: &bool) -> bool {
 }
 
 /// For `skip_serializing_if`: a count of none is left out.
-fn is_zero(n: &u32) -> bool {
+fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
@@ -323,7 +330,7 @@ pub enum FromExtension {
         /// Network events (requests and their answers) of before it joined
         /// that the extension left out, past what it holds for a tab
         /// (MAX_EARLY_EVENTS in extension/src/recorder.js); left out when none.
-        #[serde(default, skip_serializing_if = "is_zero")]
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
         missed: u32,
     },
     /// A followed tab left the recording at `t` (it closed, its debugging
@@ -852,6 +859,10 @@ pub struct Element {
     pub input_type: String,
     #[serde(deserialize_with = "null_as_default")]
     pub placeholder: String,
+    /// Which element of which document this was, 0 when not said: only
+    /// compared, so identical steps fold only when they acted on one element.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ordinal: u64,
 }
 
 /// One line of a session's `events.jsonl`, written after redaction.
@@ -932,7 +943,7 @@ pub enum Record {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opener: Option<u32>,
-        #[serde(default, skip_serializing_if = "is_zero")]
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
         missed: u32,
     },
     /// A followed tab left the recording; see [`FromExtension::TabClose`].

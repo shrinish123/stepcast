@@ -445,6 +445,201 @@ fn unpacked(html: &str, id: &str) -> String {
     text
 }
 
+/// The page's own logs and events go through the console's redaction, show in
+/// the console and, when named, among the steps; identical steps in a row are
+/// folded in the report and counted in the brief.
+#[test]
+fn custom_entries_are_redacted_and_repeated_steps_folded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-24T10-00-00-000";
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/cart".into(),
+            title: "Cart".into(),
+            request: None,
+            redact: true,
+        },
+    );
+    let click = |t: f64| FromExtension::Step {
+        session: id.into(),
+        t,
+        kind: StepKind::Click,
+        element: Element {
+            role: "button".into(),
+            name: "Add to cart".into(),
+            ordinal: 4294967297,
+            ..Element::default()
+        },
+        url: "https://app.test/cart".into(),
+        value: None,
+        navigation: None,
+        source: None,
+    };
+    for t in [1100.0, 1200.0, 1300.0, 1400.0, 1500.0] {
+        session(&mut store, click(t));
+    }
+    let custom = |t: f64, custom: &str, text: &str, data: &str| FromExtension::Cdp {
+        session: id.into(),
+        t,
+        method: "Runtime.consoleAPICalled".into(),
+        params: json!({"type": "log", "stepcast": {"custom": custom},
+            "args": [{"type": "string", "value": text}, {"type": "string", "value": data}]}),
+    };
+    session(
+        &mut store,
+        custom(
+            1600.0,
+            "event",
+            "checkout 100%s",
+            r#"{"plan":"pro","password":"hunter2-in-data"}"#,
+        ),
+    );
+    session(
+        &mut store,
+        custom(1700.0, "log", "auth token:", "tok_secret-after-name-93141"),
+    );
+    session(&mut store, click(1800.0));
+    // Secrets that lie across the 500th character, which the report cuts at:
+    // the whole text is redacted first.
+    let padded = |n: usize, secret: &str| format!("{} {secret}", "x".repeat(n));
+    for (t, text) in [
+        (1900.0, padded(470, "https://bob:PlantedUrlPw99@db.example.com/x")),
+        (1910.0, padded(490, "4111 1111 1111 1111")),
+        (1920.0, padded(480, "AKIAIOSFODNN7EXAMPLE")),
+        (1930.0, padded(485, "password=PlantedAcross55z")),
+        (
+            1940.0,
+            padded(
+                480,
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJQbGFudGVkSnd0In0.c2lnbmF0dXJlLWJ5dGVz",
+            ),
+        ),
+    ] {
+        session(&mut store, custom(t, "event", &text, "{}"));
+    }
+    // A % in the message does not stop its last words labelling the data.
+    session(
+        &mut store,
+        custom(1950.0, "log", "50%s off, password:", "PlantedPercent42w"),
+    );
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2500.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .expect("session ended");
+
+    let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
+    let stored = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    for secret in [
+        "hunter2-in-data",
+        "tok_secret-after-name-93141",
+        "PlantedUrlPw",
+        "4111 1111",
+        "AKIAIOSF",
+        "PlantedAcross",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "PlantedPercent42w",
+    ] {
+        assert!(!stored.contains(secret), "{stored}");
+        assert!(!html.contains(secret));
+    }
+    let console: serde_json::Value = serde_json::from_str(&unpacked(&html, "console-data")).unwrap();
+    let rows = console["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    let cut = rows[2]["text"].as_str().unwrap();
+    assert!(cut.len() < 520 && cut.starts_with("xxxx"), "{cut}");
+    assert_eq!(rows[0]["source"], "custom");
+    assert_eq!(rows[0]["kind"], "Custom");
+    let text = rows[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(r#"checkout 100%s {"plan":"pro","password":"#),
+        "{text}"
+    );
+
+    // Among the steps: the event, unnumbered, and the clicks folded up to it.
+    assert!(html.contains(r#"<li class="event""#));
+    assert_eq!(html.matches(r#"<li class="step repeat""#).count(), 4);
+    assert_eq!(html.matches(r#"data-more="4" data-folds="steps 2–5""#).count(), 1);
+}
+
+/// String `data` reaches the host as the string it is: the page's own entry
+/// is redacted no less than the same two strings given to `console.log`.
+#[test]
+fn string_data_of_an_entry_is_redacted_as_console_log_redacts_it() {
+    let shapes = [
+        r#"{"password":{"value":"PlantedShape1a"}}"#,
+        r#"{"secrets":["PlantedShape2b"]}"#,
+        r#"{"name":"password","value":"PlantedShape3c"}"#,
+        "Host: api.test\nAuthorization: Bearer PlantedHeader4d9x8y7z\nCookie: session=PlantedCookie5e",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqPlantedPem6f\n-----END PRIVATE KEY-----",
+        r#"curl -H "Authorization: Bearer PlantedCurl7g9x8y7z" -d '{"password":"PlantedCurl8h"}' https://api.test"#,
+        "DB_PASSWORD=PlantedEnv9i\nAPI_KEY=\"PlantedEnv10j\"",
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-24T10-00-00-000";
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            request: None,
+            redact: true,
+        },
+    );
+    let mut t = 1000.0;
+    for data in shapes {
+        for custom in [false, true] {
+            t += 10.0;
+            let mut params = json!({"type": "log", "args": [
+                {"type": "string", "value": "response"}, {"type": "string", "value": data}]});
+            if custom {
+                params["stepcast"] = json!({"custom": "log"});
+            }
+            session(
+                &mut store,
+                FromExtension::Cdp {
+                    session: id.into(),
+                    t,
+                    method: "Runtime.consoleAPICalled".into(),
+                    params,
+                },
+            );
+        }
+    }
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: t + 100.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .expect("session ended");
+    let stored = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    assert!(!stored.contains("Planted"), "{stored}");
+    let args: Vec<serde_json::Value> = stored
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["method"] == "Runtime.consoleAPICalled")
+        .map(|record| record["params"]["args"].clone())
+        .collect();
+    assert_eq!(args.len(), 2 * shapes.len());
+    for pair in args.chunks(2) {
+        assert_eq!(pair[0], pair[1]);
+    }
+}
+
 /// The packed data of the `<script>` with id `id` in `html`, unpacked.
 fn unpack_block(html: &str, id: &str) -> serde_json::Value {
     use base64::Engine;

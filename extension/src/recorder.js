@@ -16,7 +16,7 @@
 // front is a `switch` step of that tab. Only the first tab is filmed.
 //
 // Sessions live in memory only. An attached debugger keeps the service worker
-// alive (Chrome 118+, the manifest minimum), so the worker is not suspended
+// alive (Chrome 118+; the manifest minimum is 119), so the worker is not suspended
 // mid-recording; if it is restarted anyway (a crash), the host connection it
 // recorded through is gone too, and `ready` detaches the tabs it left behind.
 // It knows them from chrome.storage.session, where every tab this extension
@@ -118,8 +118,11 @@ import * as messages from './messages.js';
 import { FIRST_TAB, scopedSession } from './messages.js';
 import { EVENTS as WEB_REQUEST_EVENTS, NetworkLog, isNoiseEvent } from './network-log.js';
 import { DEBUGGER, EARLY, HOLD_MS, RequestPairs } from './request-pairs.js';
+import { CustomBudget, customEvent, postsMissedEvent } from './custom-log.js';
+import { PostListener } from './post-listener.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
+import { WebSocketFrames } from './websocket-frames.js';
 import { Navigations } from './navigation.js';
 import { MAX_ASSET_BYTES, absoluteCss, readReplayAsset } from './replay-assets.js';
 import { CHILD_LIMITS, NETWORK_BODY_BYTES, PAGE_LIMITS, ResponseBodies } from './response-bodies.js';
@@ -295,6 +298,8 @@ const FIELDS = 'content/fields.js';
  */
 export const SHOW_SECRETS = 'content/show-secrets.js';
 const STEP_LISTENER = 'content/steps.js';
+/** Injected before STEP_LISTENER, which arms it: for documents already open (see src/post-listener.js). */
+const POSTS_LISTENER = 'content/custom-log.js';
 /** The fields' classifier, rrweb's recorder, what collects the page's assets for it, then the script that runs them. */
 export const REPLAY_RECORDER = Object.freeze([
   FIELDS,
@@ -863,6 +868,8 @@ class Session {
     this.noise = new Set();
     /** The response bodies read from the debugger, and the decoded sizes of the requests; set by the recorder. */
     this.bodies = null;
+    /** The limits on WebSocket messages (src/websocket-frames.js). */
+    this.sockets = new WebSocketFrames();
     /**
      * Settles once the console messages the debugger sent so far are sent,
      * in the order they came: one whose objects are being asked for (see
@@ -950,6 +957,9 @@ export class Recorder {
   constructor(host, timeouts = {}, video = new VideoCapture()) {
     this.host = host;
     this.video = video;
+    this.posts = new PostListener((error, wanted) => this.postsFailed(error, wanted));
+    // A worker that was stopped mid-recording may have left it registered.
+    this.posts.set(false);
     this.visibleTab = new VisibleTabCapture({ minIntervalMs: timeouts.visibleTabIntervalMs });
     this.mask = new FieldMask({ classify: (tabId, values) => this.classify(tabId, values) });
     /** The host's answers awaited to `classify` requests, by request id, and the last id. */
@@ -1706,16 +1716,19 @@ export class Recorder {
     if (known && !this.isCurrent(session)) throw new Error(this.endedEarly(session));
     if (session.abandoned || !open) {
       if (this.isCurrent(session)) this.sessions.delete(tabId);
+      this.syncPosts();
       throw new Error(ENDED_EARLY);
     }
     if (!scriptable) {
       if (this.isCurrent(session)) this.sessions.delete(tabId);
+      this.syncPosts();
       throw refusal.cause ?? refusal;
     }
     if (!this.hostKnows(session)) throw new Error(HOST_GONE);
     session.debugger = 'detached';
     session.noDebuggerReason = refusal.message;
     this.sessions.set(tabId, session);
+    this.syncPosts();
     // Requests the debugger saw start while it was enabled will not end for it.
     session.settler.forgetRequests();
   }
@@ -1749,6 +1762,7 @@ export class Recorder {
     // Known from here, so a stop or a closed tab ends it, but announced to
     // the host only once it is recording, so a failure is one error.
     this.sessions.set(tabId, session);
+    this.syncPosts();
     session.debugger = 'attached';
     const cutOff = () => new DebuggerRefused(detachReason(session.detachReason));
     try {
@@ -1767,6 +1781,7 @@ export class Recorder {
       }
       if (session.debuggerFree) throw cutOff();
       this.sessions.delete(tabId);
+      this.syncPosts();
       await detachQuietly(session.target);
       throw error;
     }
@@ -2262,10 +2277,19 @@ export class Recorder {
       }
       this.onWorkerLine(session, child, method, params, false, now);
       this.postConsole(session, now, method, params, child);
+    } else if (method.startsWith('Network.webSocket') && RECORDED_EVENTS.has(method)) {
+      this.postSocket(session, method, params, now, child);
     } else if (method.startsWith('Network.') && RECORDED_EVENTS.has(method)) {
       this.postChildNetwork(session, child, method, params, now);
       // Its ExtraInfo events on the tab's session that came first, held until it started.
       if (method === 'Network.requestWillBeSent') this.releaseExtra(session, params?.requestId, child);
+    }
+  }
+
+  /** Sends a WebSocket event within the limits on messages; one of `child` tagged. */
+  postSocket(session, method, params, t, child = null) {
+    for (const [sent, sentParams] of session.sockets.take(method, params)) {
+      if (!this.post(session, messages.cdp(session.id, t, sent, child ? tagged(sentParams, child) : sentParams))) break;
     }
   }
 
@@ -2511,6 +2535,7 @@ export class Recorder {
     session.abandoned = true;
     if (!this.isCurrent(session)) return;
     this.sessions.delete(session.target.tabId);
+    this.syncPosts();
     detachQuietly(session.target);
   }
 
@@ -2577,6 +2602,8 @@ export class Recorder {
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
     if (!this.isCurrent(session)) return;
+    // What was left out of the sockets still open, the stop's wait included.
+    for (const [method, params] of session.sockets.leftOut()) this.post(session, messages.cdp(session.id, Date.now(), method, params));
     // The screencast needs the debugger until the video has ended.
     const { tabId } = session.target;
     const closing = this.end(session, reason).then(() => detachQuietly(session.target));
@@ -2600,6 +2627,7 @@ export class Recorder {
     if (!this.isCurrent(session)) return;
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
+    this.syncPosts();
     // A start that never began is answered with an error instead.
     if (session.announced) this.notice = `The last recording ended because ${reason}.`;
     this.video.discard(session.id);
@@ -2645,6 +2673,41 @@ export class Recorder {
     // Before the request the step may make, so a new page is told from a frame's.
     if (session.topFrame === null && !session.debuggerFree) this.findTopFrame(session);
     session.settler.step({ t: message.t, kind: message.kind });
+  }
+
+  /** Has new documents heard from their start while any tab is recorded. */
+  syncPosts() {
+    this.posts.set(this.sessions.size > 0);
+  }
+
+  /** A change of the posts listener Chrome refused: said on the console, and in each recording it costs. */
+  postsFailed(error, wanted) {
+    console.warn('stepcast: could not change the listener for posted messages', error);
+    if (!wanted) return;
+    for (const session of this.sessions.values()) {
+      if (session.postsWarned) continue;
+      session.postsWarned = true;
+      const [method, params] = postsMissedEvent(error);
+      const message = messages.cdp(session.id, Date.now(), method, params);
+      if (session.announced) this.post(session, message);
+      else session.notRecordedWaiting.push(message);
+    }
+  }
+
+  /**
+   * A log or event of the page's own (see src/custom-log.js), reported by
+   * content/steps.js in the top document (`frameId` 0) or a frame inside it.
+   */
+  onCustom(tabId, report, { frameId = 0, origin = '' } = {}) {
+    const session = this.sessions.get(tabId);
+    if (!session) return;
+    const entry = customEvent(report, frameId === 0 ? null : origin);
+    if (!entry) return;
+    session.custom ??= new CustomBudget();
+    const admitted = session.custom.admit(frameId);
+    if (!admitted) return;
+    const [method, params, t] = admitted === true ? entry : admitted;
+    this.post(session, messages.cdp(session.id, t ?? Date.now(), method, params));
   }
 
   /**
@@ -2792,6 +2855,8 @@ export class Recorder {
       // keepsCopy).
       if (isWorkerCopy(method, params) && (session.stopping || !this.keepsCopy(session, params.entry, Date.now()))) return;
       this.postConsole(session, Date.now(), method, params);
+    } else if (method.startsWith('Network.webSocket') && RECORDED_EVENTS.has(method)) {
+      this.postSocket(session, method, params, Date.now());
     } else if (RECORDED_EVENTS.has(method)) {
       const t = Date.now();
       this.post(session, messages.cdp(session.id, t, method, this.withBodySize(session, method, params)));
@@ -3507,6 +3572,7 @@ export class Recorder {
     this.flushNavigation(session);
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
+    this.syncPosts();
     this.disarmPage(session);
     this.stopWithoutDebugger(session);
     if (session.early) this.dropEarly(session.target.tabId, session.early);
@@ -3702,7 +3768,7 @@ export class Recorder {
       withTimeout(chrome.scripting.executeScript({ target, files }), this.timeouts.script, 'injecting the step listener timed out');
     // The settle watcher watches the top document only. It is asked for
     // first, so it is there before the step listener can report anything.
-    const inject = (target) => Promise.all([run({ tabId }, [SETTLE_WATCHER]), run(target, forSession(session, [FIELDS, STEP_LISTENER]))]);
+    const inject = (target) => Promise.all([run({ tabId }, [SETTLE_WATCHER]), run(target, forSession(session, [FIELDS, POSTS_LISTENER, STEP_LISTENER]))]);
     // Without the debugger, the page's console is reported by a script in it too.
     if (session.debuggerFree) this.armPageConsole(session);
     try {

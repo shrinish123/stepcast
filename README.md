@@ -299,6 +299,65 @@ query. Under an argument named for signing in (`auth`, `credentials`) every
 variable is masked, harmless ones too: `signIn(auth: {provider: $p,
 redirectTo: $r})` hides both values.
 
+### Custom logs
+
+A page can add its own lines to a recording, with no library to load. It posts
+a message to its own window:
+
+```js
+// A line in the Console pane, tagged "Custom".
+window.postMessage({ stepcast: 'log', message: 'Cart loaded', data: { items: 3 } }, '*');
+
+// A named event: in the Console pane, and among the steps, tagged "Page event".
+window.postMessage({ stepcast: 'event', name: 'checkout started', data: { plan: 'pro' } }, '*');
+```
+
+Nothing is sent anywhere unless the tab is being recorded. `postMessage` copies
+what is posted at once, whether or not anything listens, and stepcast reads that
+copy later, so posting runs none of the page's code differently and the
+`postMessage` call takes no longer while recording. The page's own `message`
+listeners receive these too.
+
+**A page can still notice it is being recorded by timing.** While recording,
+every posted message is read on the page's own thread to see whether it is for
+stepcast, so after posting a very large one (megabytes) the page's later work
+is delayed by the time that takes.
+
+- What a page posts while it loads, after a navigation or a reload during the
+  recording, is heard. A tab that was already open when its recording started
+  is heard from then on, and there a `message` listener of the page's that
+  calls `stopImmediatePropagation()` keeps messages from stepcast: reload the
+  page once to get ahead of it.
+- While any tab is recorded, stepcast's listener is in the new documents of
+  other tabs too; it reads nothing there and lets go of what it heard at once.
+- A message posted just as the page is left may be lost.
+- Posted messages are read about a second later. A `ReadableStream` or
+  `TransformStream` transferred to the page's own window can be received only
+  once: **a listener of the page's that reads such a message more than a second
+  after it arrives gets `null` while the tab is recorded**, which also tells it
+  that it is.
+- They are redacted as console messages are, before anything is cut.
+- A string `data` is taken as it is, anything else as JSON. A message or name
+  that is not a string shows as `[message is not a string]`.
+- `data` other than a string must be what `JSON.stringify` can write. `postMessage` itself throws
+  for what cannot be copied, such as a function.
+- The report shows 500 characters of a message or name. One over 16,000, or
+  `data` over 3,000 characters, is left out whole.
+- A frame inside the page can post to its own window; its entries say which
+  origin they came from.
+- A recording keeps 1,000 entries, of which frames inside the page get 100
+  each and 300 in all, and warns in the console past that.
+- Messages posted before the recording started are not kept, and web workers
+  cannot send them.
+
+Identical steps in a row, such as the same button clicked five times, show as
+one step with "+4 more (steps 2–5)", which opens them. Steps are identical
+when they did the same to the same element on the same page address, no more
+than 10 seconds apart, so a step that changed the address (the next page of a
+list, with `pushState` or a full load) is not folded;
+tick boxes, radio buttons, and typed values that were hidden or cut are never
+folded. The "Copy for agent" brief says "1–5. … (5 times)".
+
 ### Redaction off
 
 For a test account, when whoever reads the report may see everything, a
@@ -701,7 +760,7 @@ Tools:
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
 | `get_summary` | Title, URL, duration, where it was recorded (`environment`: browser and version, OS and version, viewport, screen, pixel ratio, zoom, language, time zone, connection, page at the start and end, local start and end times), counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), the stretches recorded without the debugger and why (`debugger_free`), screenshots skipped and why, first failed requests and console errors |
-| `get_steps` | Clicks, inputs, submits, page-change steps (`navigate`: open, back, forward, reload), notes and navigations, with a suggested Playwright locator. Steps carry `step`, their number in the report |
+| `get_steps` | Clicks, inputs, submits, page-change steps (`navigate`: open, back, forward, reload), notes, navigations and the page's own named events (`event`), with a suggested Playwright locator. Steps carry `step`, their number in the report, and the first of identical steps in a row says how many there are (`repeats`) |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
 | `get_console` | Console messages, from a lowest `level` up |

@@ -271,6 +271,14 @@ pub struct TimelineRow {
     pub selector: String,
     /// Its tab, for the tab filter, in a session that followed tabs.
     pub tab: Option<u32>,
+    /// Identical steps that follow this one and are folded under it, and
+    /// which they are: `steps 2–3`.
+    pub more: usize,
+    pub folds: String,
+    /// One of those folded steps.
+    pub repeat: bool,
+    /// Says that the row is not an act of the person's.
+    pub tag: Option<String>,
 }
 
 /// A problem's mark under the replay's position bar: when, what, and the
@@ -1101,7 +1109,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
     // each tab's own, in a session that followed tabs.
     let mut pages: HashMap<u32, &str> = HashMap::from([(model::FIRST_TAB, rec.url.as_str())]);
     let mut rows = Vec::with_capacity(rec.timeline.len());
-    for (index, entry) in rec.timeline.iter().enumerate() {
+    for (index, (entry, repeats)) in rec.timeline.iter().zip(rec.repeat_counts()).enumerate() {
         let of_tab = rec.entry_tab(index);
         let tab = rec.has_tabs().then_some(of_tab);
         let mut page = pages
@@ -1122,6 +1130,10 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             title_after: String::new(),
             selector: String::new(),
             tab,
+            more: 0,
+            folds: String::new(),
+            repeat: false,
+            tag: None,
         };
         let row = match entry {
             Entry::Step {
@@ -1196,6 +1208,13 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 };
                 TimelineRow {
                     numbered: true,
+                    more: repeats.saturating_sub(1),
+                    folds: match repeats {
+                        0 | 1 => String::new(),
+                        2 => format!("step {}", number + 1),
+                        _ => format!("steps {}–{}", number + 1, number + repeats - 1),
+                    },
+                    repeat: repeats == 0,
                     full_title,
                     detail,
                     typed,
@@ -1211,6 +1230,16 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             // Not numbered: a note is not a step.
             // The dashed marker says it is a note; screen readers hear "Note".
             Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT)),
+            Entry::Event {
+                name, data, target, ..
+            } => TimelineRow {
+                detail: truncate(data, MAX_TIMELINE_TEXT),
+                tag: Some(match target {
+                    Some(target) => format!("Page event from {} {}", target.label(), target.origin),
+                    None => "Page event".into(),
+                }),
+                ..plain("", "event", truncate(name, MAX_TIMELINE_TEXT))
+            },
             // A page change no step of the person's made (a redirect, an app
             // moving on) is not a step; one a click made is that click's.
             Entry::Navigation { url, .. } => {
