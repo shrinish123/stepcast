@@ -202,14 +202,42 @@
     let ticks = 0;
     /** The walk of the whole page under way, or null. */
     let walk = null;
+    /**
+     * The marks this set, by element: the names, so `added` holds each once,
+     * and the tick each was last set again after the page took it away. A
+     * page that takes a mark away at once (its own MutationObserver) gets it
+     * back once a tick, not in a loop of microtasks; the host keeps the text
+     * masked meanwhile, as it keeps a mark taken away.
+     */
+    let setBy = new WeakMap();
+    /** Marks the page took away again within a tick, set again at the next. */
+    let owed = [];
 
     const OBSERVE_ROOT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'name', 'slot'] };
     const OBSERVE_DOCUMENT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'slot'] };
 
     const mark = (el, name) => {
       if (el.hasAttribute(name)) return;
+      let set = setBy.get(el);
+      if (!set) {
+        set = { names: new Set(), tick: new Map(), owed: new Map() };
+        setBy.set(el, set);
+      }
+      if (set.names.has(name)) {
+        // Set before and taken away by the page: again once a tick.
+        if (set.tick.get(name) === ticks) {
+          if (set.owed.get(name) !== ticks) {
+            set.owed.set(name, ticks);
+            owed.push({ ref: new WeakRef(el), name });
+          }
+          return;
+        }
+        set.tick.set(name, ticks);
+      } else {
+        set.names.add(name);
+        added.push({ ref: new WeakRef(el), name });
+      }
       el.setAttribute(name, OUR_MARK);
-      added.push({ ref: new WeakRef(el), name });
       if (name === MASK_NAME) {
         ours.add(el);
         fresh.push(el);
@@ -331,8 +359,11 @@
         if (record.type === 'attributes' && record.attributeName === MASK_NAME) {
           // A mark that came or went may mask a slot anywhere below it, out
           // of roots and frames: every root is marked again (a mark is never
-          // taken back here). The marks this sets itself are handled as set.
-          if (!(ours.has(target) && target.getAttribute(MASK_NAME) === OUR_MARK)) all = true;
+          // taken back here). The marks this sets itself are handled as set,
+          // and one of them the page took away is set again on its own
+          // (once a tick, see `mark`).
+          if (ours.has(target) && !target.hasAttribute(MASK_NAME)) mark(target, MASK_NAME);
+          else if (!(ours.has(target) && target.getAttribute(MASK_NAME) === OUR_MARK)) all = true;
           continue;
         }
         if (record.type === 'childList') for (const node of record.addedNodes ?? []) if (node.nodeType === 1) find(node, touched);
@@ -381,6 +412,18 @@
         // As in start().
       }
       ticks += 1;
+      // The marks the page took away more than once in the tick that ended.
+      const due = owed;
+      owed = [];
+      try {
+        for (const { ref, name } of due) {
+          const el = ref.deref();
+          if (el?.isConnected) mark(el, name);
+        }
+        settle();
+      } catch {
+        // As in start().
+      }
       if (ticks % FULL_WALK_TICKS === 0 && !walk) startWalk();
     }
 
@@ -447,6 +490,8 @@
         if (el?.getAttribute(name) === OUR_MARK) el.removeAttribute(name);
       }
       added = [];
+      setBy = new WeakMap();
+      owed = [];
       fresh = [];
       roots = new Set();
       listened = new WeakSet();

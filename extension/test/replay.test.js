@@ -794,6 +794,40 @@ test('a change marks again only the roots it touches; a mark that comes marks th
   page.replay.disarm();
 });
 
+test('a page that takes a mark away each time it is set gets it back once a tick, not in a loop', () => {
+  const shown = new FakeElement('b');
+  const host = maskedDefaultHost([shown]);
+  const observers = fakeObservers();
+  let sets = 0;
+  let fighting = false;
+  const set = shown.setAttribute.bind(shown);
+  shown.setAttribute = (name, value) => {
+    set(name, value);
+    if (name !== 'data-stepcast-mask') return;
+    sets += 1;
+    // The page's own observer takes it away at once, and says so.
+    if (fighting && sets < 10_000) {
+      shown.removeAttribute(name);
+      observers.deliver({ type: 'attributes', attributeName: name, target: shown });
+    }
+  };
+  const page = loadPage({ fields: true, elements: [host], globals: observers.globals });
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), true, 'marked at the start');
+  fighting = true;
+  const before = sets;
+  shown.removeAttribute('data-stepcast-mask');
+  observers.deliver({ type: 'attributes', attributeName: 'data-stepcast-mask', target: shown });
+  assert.ok(sets - before <= 1, `set again at most once in the tick: ${sets - before}`);
+  for (let tick = 0; tick < 5; tick += 1) page.tickStyles();
+  assert.ok(sets - before <= 6, `once a tick: ${sets - before}`);
+  // A page that stops fighting keeps the mark.
+  fighting = false;
+  page.tickStyles();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), true);
+  page.replay.disarm();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), false, 'taken away at the stop, once');
+});
+
 test('the roots of hosts that left the page are let go', () => {
   const gone = maskedDefaultHost([]);
   const kept = maskedDefaultHost([]);
