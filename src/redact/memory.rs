@@ -56,11 +56,14 @@ const MAX_ADDED: usize = 1024;
 /// Values remembered from WebSocket messages, apart from the others
 /// ([`SecretMemory::remember_from_frames`]).
 const MAX_FROM_FRAMES: usize = 1024;
-/// At most this many IP addresses are remembered ([`Recall::Address`]),
-/// apart from the other values: the first ones, the person's own from the
-/// first requests' headers, are kept, and a page listing many addresses
-/// neither pushes them out nor any secret.
-const MAX_ADDRESSES: usize = 32;
+/// At most this many IP addresses are remembered from client headers
+/// ([`Recall::HeaderAddress`]), and as many again from data: client keys in
+/// bodies, queries and WebSocket messages ([`Recall::Address`]), apart from
+/// the other values. The person's own address mostly comes from the first
+/// responses' client headers (`X-Client-IP`, `X-Forwarded-For`); its slots
+/// are its own, so a page listing many client addresses in its data never
+/// keeps it out, and no address ever pushes a secret out.
+const MAX_ADDRESSES: usize = 16;
 /// Longer values are not remembered. Large JSON Web Tokens are still found by shape.
 const MAX_VALUE_LEN: usize = 4096;
 /// How many new values wait in the small tier before a batch moves to the large one.
@@ -116,10 +119,12 @@ pub enum Recall {
     IfTokenLike,
     /// Values under password-like keys: anything that could be a password.
     IfPasswordLike,
-    /// The IP address of the person's machine, from a client header or key
-    /// (`X-Real-IP`, `client_ip`): remembered whatever its length, if it is
-    /// one address.
+    /// The IP address of the person's machine, from a client key in data
+    /// (`client_ip`): remembered whatever its length, if it is one address.
     Address,
+    /// The same, from a client header (`X-Real-IP`, `X-Forwarded-For`), with
+    /// slots of its own ([`MAX_ADDRESSES`]).
+    HeaderAddress,
 }
 
 #[derive(Debug)]
@@ -152,6 +157,9 @@ pub struct SecretMemory {
     /// IP addresses of the person's machine, with a budget of their own
     /// ([`SecretMemory::remember_address`]).
     addresses: Tier,
+    /// How many of `addresses` came from headers, and how many from data.
+    header_addresses: usize,
+    data_addresses: usize,
     /// Where in a text a value of either tier could end.
     filter: EndFilter,
     /// The stretches of the last text the automatons read, kept for reuse.
@@ -174,6 +182,8 @@ impl Default for SecretMemory {
             frames: Tier::new(DIRECT_SEARCH_WORK),
             frames_only: HashSet::new(),
             addresses: Tier::new(DIRECT_SEARCH_WORK),
+            header_addresses: 0,
+            data_addresses: 0,
             filter: EndFilter::default(),
             stretches: Vec::new(),
         }
@@ -435,7 +445,7 @@ fn worth_remembering(value: &str, recall: Recall) -> bool {
         Recall::IfOpaque => is_opaque_token(value),
         Recall::IfTokenLike => is_token_like(value),
         Recall::IfPasswordLike => is_token_like(value) || is_password_like(value),
-        Recall::Address => value.parse::<std::net::IpAddr>().is_ok(),
+        Recall::Address | Recall::HeaderAddress => value.parse::<std::net::IpAddr>().is_ok(),
     }
 }
 
@@ -452,8 +462,8 @@ impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if recall == Recall::Address {
-            return self.remember_address(value);
+        if matches!(recall, Recall::Address | Recall::HeaderAddress) {
+            return self.remember_address(value, recall);
         }
         if self.frozen || !worth_remembering(value, recall) {
             return false;
@@ -492,17 +502,24 @@ impl SecretMemory {
     }
 
     /// Remembers `value`, an IP address of the person's machine, in a tier
-    /// of its own with room for [`MAX_ADDRESSES`]: once full, later
-    /// addresses are not remembered, so neither the first ones nor any other
-    /// value is ever pushed out by them.
-    fn remember_address(&mut self, value: &str) -> bool {
+    /// of its own, with [`MAX_ADDRESSES`] slots for addresses from headers
+    /// and as many for those from data: once a kind's slots are full, later
+    /// addresses of that kind are not remembered, so neither the first ones
+    /// nor any other value is ever pushed out by them.
+    fn remember_address(&mut self, value: &str, recall: Recall) -> bool {
+        let used = if recall == Recall::HeaderAddress {
+            &mut self.header_addresses
+        } else {
+            &mut self.data_addresses
+        };
         if self.frozen
-            || self.addresses.values.len() >= MAX_ADDRESSES
-            || !worth_remembering(value, Recall::Address)
+            || *used >= MAX_ADDRESSES
+            || !worth_remembering(value, recall)
             || !self.known.insert(value.to_string())
         {
             return false;
         }
+        *used += 1;
         self.generation += 1;
         self.addresses.push(value.to_string());
         true
@@ -563,8 +580,8 @@ impl SecretMemory {
     /// remember are kept, and forgotten, exactly as without it.
     pub fn remember_added(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if recall == Recall::Address {
-            return self.remember_address(value);
+        if matches!(recall, Recall::Address | Recall::HeaderAddress) {
+            return self.remember_address(value, recall);
         }
         if self.frozen || !worth_remembering(value, recall) {
             return false;
@@ -593,11 +610,13 @@ impl SecretMemory {
     /// [`SecretMemory::remember`] does, but apart, with its own budget of
     /// [`MAX_FROM_FRAMES`] values: a socket that sends a new token every
     /// tick forgets its own older ones, never a value the rest of the
-    /// session gave (which main, without messages, keeps).
+    /// session gave (which main, without messages, keeps). The exception is
+    /// an IP address under a client key: it goes into the address slots
+    /// ([`SecretMemory::remember_address`]) and is masked everywhere.
     pub fn remember_from_frames(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if recall == Recall::Address {
-            return self.remember_address(value);
+        if matches!(recall, Recall::Address | Recall::HeaderAddress) {
+            return self.remember_address(value, recall);
         }
         if self.frozen || self.known.contains(value) || !worth_remembering(value, recall) {
             return false;
@@ -624,7 +643,8 @@ impl SecretMemory {
     }
 
     /// Where the values only WebSocket messages gave occur in `text`,
-    /// overlapping ones as one. The readings of the rules never see them
+    /// overlapping ones as one (addresses from messages are in the address
+    /// slots instead, found by [`SecretMemory::spans_in`]). The readings of the rules never see them
     /// ([`SecretMemory::spans_in`] leaves them out), so they read every text
     /// as they would without the messages; they are masked over what the
     /// rules made of an event, after ([`super::Redactor::redact_cdp_event`]).
@@ -778,23 +798,57 @@ fn is_whole_token(text: &[u8], start: usize, end: usize) -> bool {
 }
 
 /// Whether the address at `text[start..end]` goes on past the match: an
-/// IPv6 address with a hex digit or `:` next to it (`2401:db8::1` inside
-/// `2401:db8::1:5`), an IPv4 address with `.` and a digit next to it
-/// (`49.36.17.201.5`, `5.49.36.17.201`).
+/// IPv6 address inside a longer one ([`longer_ipv6_around`]), an IPv4
+/// address with `.` and a digit next to it (`49.36.17.201.5`,
+/// `5.49.36.17.201`).
 fn continues_address(text: &[u8], start: usize, end: usize) -> bool {
     let value = &text[start..end];
+    if value.contains(&b':') {
+        return std::str::from_utf8(value).is_ok_and(|v| v.parse::<std::net::Ipv6Addr>().is_ok())
+            && longer_ipv6_around(text, start, end);
+    }
     let before = start.checked_sub(1).map(|at| text[at]);
     let after = text.get(end).copied();
-    if value.contains(&b':') {
-        let joins = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_hexdigit() || b == b':');
-        return (joins(before) || joins(after))
-            && std::str::from_utf8(value).is_ok_and(|v| v.parse::<std::net::Ipv6Addr>().is_ok());
-    }
     let dotted_digit =
         |dot: Option<u8>, digit: Option<&u8>| dot == Some(b'.') && digit.is_some_and(u8::is_ascii_digit);
     (dotted_digit(after, text.get(end + 1))
         || dotted_digit(before, start.checked_sub(2).and_then(|at| text.get(at))))
         && std::str::from_utf8(value).is_ok_and(|v| v.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
+/// Whether the run of hex digits, `:` and `.` around `text[start..end]` is
+/// a longer IPv6 address than the match (`1:2405:…::1`, `2405:…::1:5`).
+/// Hex letters that begin or end a word (`at:2405:…`, `…::1:dst`) and a
+/// `:` or `.` at the run's ends (`…::1: refused`) are no part of it.
+fn longer_ipv6_around(text: &[u8], start: usize, end: usize) -> bool {
+    let in_run = |b: u8| b.is_ascii_hexdigit() || b == b':' || b == b'.';
+    let is_separator = |b: u8| b == b':' || b == b'.';
+    let mut from = start;
+    while from > 0 && in_run(text[from - 1]) {
+        from -= 1;
+    }
+    let mut to = end;
+    while to < text.len() && in_run(text[to]) {
+        to += 1;
+    }
+    // Glued to a word: the run starts after its first separator, or ends
+    // at its last one.
+    if from > 0 && text[from - 1].is_ascii_alphanumeric() {
+        from = (from..start)
+            .find(|&at| is_separator(text[at]))
+            .map_or(start, |at| at + 1);
+    }
+    if to < text.len() && text[to].is_ascii_alphanumeric() {
+        to = (end..to).rev().find(|&at| is_separator(text[at])).unwrap_or(end);
+    }
+    while to > end && is_separator(text[to - 1]) {
+        to -= 1;
+    }
+    while from < start && is_separator(text[from]) {
+        from += 1;
+    }
+    (from, to) != (start, end)
+        && std::str::from_utf8(&text[from..to]).is_ok_and(|run| run.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
 /// Whether `value`, an IPv4 address, ends where it is even with the byte

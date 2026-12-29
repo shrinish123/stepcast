@@ -114,7 +114,7 @@ fn apply_rules(
         }
         "Network.responseReceivedExtraInfo" => {
             if let Some(headers) = params.get_mut("headers") {
-                r.response_headers_redacted(headers);
+                r.headers_redacted(headers);
             }
             for key in ["blockedCookies", "exemptedCookies"] {
                 if let Some(Value::Array(entries)) = params.get_mut(key) {
@@ -787,11 +787,10 @@ fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
 
 fn response_fields(r: &mut Redactor, response: &mut Map<String, Value>) {
     url_field(r, response, "url");
-    if let Some(headers) = response.get_mut("headers") {
-        r.response_headers_redacted(headers);
-    }
-    if let Some(headers) = response.get_mut("requestHeaders") {
-        r.headers_redacted(headers);
+    for key in ["headers", "requestHeaders"] {
+        if let Some(headers) = response.get_mut(key) {
+            r.headers_redacted(headers);
+        }
     }
     // Raw header text and TLS details duplicate the maps above or add nothing to a report.
     for key in ["headersText", "requestHeadersText", "securityDetails"] {
