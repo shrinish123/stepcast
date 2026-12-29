@@ -55,12 +55,18 @@ window.probe = async () => {
     }, { capture: true, once: true });
     addEventListener('message', () => { order.push('bubble'); setTimeout(done, 50); }, { once: true });
     setTimeout(() => order.push('timeout-before'));
-    const start = performance.now();
     postMessage({ stepcast: 'log', message: 'probe', data }, '*');
-    window.postMs = Math.round(performance.now() - start);
     order.push('posted');
   });
-  return { getter, order: order.join(), postMs: window.postMs };
+  // The median of several more: the first call's time varies on its own.
+  const times = [];
+  for (let i = 0; i < 7; i += 1) {
+    await new Promise((done) => setTimeout(done, 700));
+    const start = performance.now();
+    postMessage({ stepcast: 'log', message: 'probe', data: { big: data.big } }, '*');
+    times.push(Math.round(performance.now() - start));
+  }
+  return { getter, order: order.join(), postMs: times.sort((a, b) => a - b)[3] };
 };
 </script>`;
 
