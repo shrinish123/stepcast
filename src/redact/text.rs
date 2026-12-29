@@ -178,9 +178,16 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
                 Some(separator) => i = separator.end,
                 None => break,
             }
+            // A long run is read as it goes: the groups no card that starts
+            // later can reach are let go, so only a few are kept.
+            if groups.len() >= RUN_CHUNK {
+                let starts = groups.len() - (MAX_CARD_GROUPS - 1);
+                card_windows(bytes, &groups, starts, &mut spans);
+                groups.drain(..starts);
+            }
         }
         if digits >= 13 {
-            card_windows(bytes, &groups, &mut spans);
+            card_windows(bytes, &groups, groups.len(), &mut spans);
         }
     }
     spans
@@ -246,18 +253,24 @@ const CARD_GROUPINGS: [&[usize]; 9] = [
     &[4, 6, 4],
 ];
 
-/// Adds the span of each card number in a run of `groups` to `spans`,
-/// joining overlapping ones: from each group that starts as a card does,
-/// the group alone if it has 13 to 19 digits, or the groups after it in a
-/// card's grouping ([`CARD_GROUPINGS`]), joined by the same separator. Each
-/// group is read at most once per grouping, so a long run of groups costs
-/// no more than its length.
-fn card_windows(bytes: &[u8], groups: &[DigitGroup], spans: &mut Vec<Range<usize>>) {
+/// The most groups a card is printed in ([`CARD_GROUPINGS`]).
+const MAX_CARD_GROUPS: usize = 5;
+
+/// How many groups of a run [`card_spans`] keeps before it reads them.
+const RUN_CHUNK: usize = 64;
+
+/// Adds the span of each card number that starts in the first `starts` of
+/// a run of `groups` to `spans`, joining overlapping ones: from each group
+/// that starts as a card does, the group alone if it has 13 to 19 digits,
+/// or the groups after it in a card's grouping ([`CARD_GROUPINGS`]), joined
+/// by the same separator. Each group is read at most once per grouping, so
+/// a long run of groups costs no more than its length.
+fn card_windows(bytes: &[u8], groups: &[DigitGroup], starts: usize, spans: &mut Vec<Range<usize>>) {
     let mut add = |span: Range<usize>| match spans.last_mut() {
         Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
         _ => spans.push(span),
     };
-    for (first, group) in groups.iter().enumerate() {
+    for (first, group) in groups.iter().enumerate().take(starts) {
         // A fraction is never a card's start; a whole part only of a card
         // that ends there (`4111…1111.00`: a card and an amount run together).
         if group.fraction || !starts_as_card(&bytes[group.digits.start..]) {
@@ -1742,6 +1755,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn cards_anywhere_in_a_long_run_of_groups_are_masked() {
+        let mut r = Redactor::new();
+        for before in 0..140 {
+            let text = format!("{}4111 1111 1111 1111 7 7 7 7 7", "7 ".repeat(before));
+            let out = r.redact_text(&text);
+            assert!(
+                !out.contains("4111") && out.ends_with("7 7 7 7 7"),
+                "{before}: {out}"
+            );
+        }
+    }
+
+    #[test]
     fn numbers_that_only_add_up_to_a_card_are_kept() {
         let mut r = Redactor::new();
         for kept in [
@@ -1774,6 +1800,7 @@ pub(super) mod tests {
             ("6250 9410 0652 8599 016", ""),
             ("4111 1111 1111 1111 1", ""),
             ("4111111111111111.00", ".00"),
+            ("7 7 7 4111 1111 1111 1111 7 7", " 7 7"),
             ("4111 1111 1111 1111.5", ".5"),
         ] {
             let out = r.redact_text(text);
