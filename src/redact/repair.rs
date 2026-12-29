@@ -27,9 +27,11 @@ enum Want {
     Next,
 }
 
-/// `text`, a JSON document cut short, closed into one that parses: `None`
-/// when it holds no complete value to keep, or is not JSON.
-pub(super) fn close_json(text: &str) -> Option<String> {
+/// `text`, a JSON document cut short, closed into one that parses, and how
+/// many containers the cut left open (the last value of each holds the next
+/// one, so they are the chain of last values from the top): `None` when it
+/// holds no complete value to keep, or is not JSON.
+pub(super) fn close_json(text: &str) -> Option<(String, usize)> {
     let cut = scan(text)?;
     // Past the JSON parser's depth limit the closed text would not parse
     // either; the text passes read it as it came.
@@ -44,7 +46,7 @@ pub(super) fn close_json(text: &str) -> Option<String> {
     for &container in cut.open.iter().rev() {
         out.push(if container == b'{' { '}' } else { ']' });
     }
-    Some(out)
+    Some((out, cut.open.len()))
 }
 
 /// Where a cut document is kept to, and what is left open there.
@@ -238,7 +240,7 @@ mod tests {
     use serde_json::Value;
 
     fn closed(text: &str) -> Value {
-        let repaired = close_json(text).unwrap_or_else(|| panic!("no repair for {text}"));
+        let (repaired, _) = close_json(text).unwrap_or_else(|| panic!("no repair for {text}"));
         serde_json::from_str(&repaired).unwrap_or_else(|e| panic!("{repaired}: {e}"))
     }
 
