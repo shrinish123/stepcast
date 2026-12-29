@@ -164,6 +164,12 @@ async function main() {
     await sleep(2000);
     await cdp.send('Target.activateTarget', { targetId: firstId });
     await sleep(1000);
+    // A popup whose page comes after two slow redirects: each hop once.
+    await click(first, '#chain');
+    await attachTo(cdp, 'hop=2');
+    await sleep(1500);
+    await cdp.send('Target.activateTarget', { targetId: firstId });
+    await sleep(1000);
     await click(first, '#buy');
     await sleep(2000);
 
@@ -175,7 +181,7 @@ async function main() {
     const records = recordsOf(dir);
     const opens = records.filter((r) => r.type === 'tab-open');
     check(
-      opens.length === 3 &&
+      opens.length === 4 &&
         opens[0].tab === 2 &&
         opens[0].url.includes('/popup.html') &&
         opens[0].opener === 1 &&
@@ -188,6 +194,11 @@ async function main() {
     const popupDocument = request('/popup.html');
     check(popupDocument?.tab === 2 && popupDocument.params.type === 'Document', "the popup's own document request, made as it opened, is of tab 2");
     check(request('from-help-tab')?.tab === 3, "the new tab's request is of tab 3");
+    const hops = [0, 1, 2].map((n) => records.filter((r) => r.type === 'cdp' && r.method === 'Network.requestWillBeSent' && r.params.request?.url?.includes(`/chain?hop=${n}&`)));
+    check(
+      hops.every((each) => each.length === 1 && each[0].tab === 5),
+      `each hop of a slow redirect chain in a popup is recorded once, on tab 5 (${hops.map((each) => each.map((r) => r.tab).join('+') || 'none').join(', ')})`,
+    );
     const posts = records.filter((r) => r.type === 'cdp' && r.method === 'Network.requestWillBeSent' && r.params.request?.url?.includes('callback-post'));
     check(
       posts.length === 1 && posts[0].tab === 4 && posts[0].params.request.method === 'POST',

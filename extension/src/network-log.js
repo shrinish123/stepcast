@@ -269,6 +269,13 @@ export class NetworkLog {
     this.requests = new Map();
     /** Whether requests that start now are recorded. */
     this.taking = false;
+    /**
+     * Which requests it takes, by their onBeforeRequest details, when set:
+     * one log can own requests up to a time and another after it (see
+     * takeEarly in src/recorder.js). Later hops of a request it took stay
+     * its own.
+     */
+    this.admits = null;
     this.listeners = [];
     /** The address of the last document the tab requested for its top frame, until a page change takes it. */
     this.documentUrl = null;
@@ -368,6 +375,7 @@ export class NetworkLog {
         return;
       }
       if (!this.taking || this.requests.size >= MAX_OPEN_REQUESTS) return;
+      if (this.admits && !this.admits(details)) return;
       this.requests.set(id, new Followed(details));
       return;
     }
