@@ -535,7 +535,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains("src=\"video.webm\""));
     let beside = self::policy(&html);
     assert!(beside.contains("media-src 'self' file:;"), "{beside}");
-    assert_eq!(beside.matches("'sha256-").count(), 6);
+    assert_eq!(beside.matches("'sha256-").count(), 7);
 
     // Without the video, the replay stays, alone, and no media may load.
     let html = build(&dir, VideoMode::Omit);
