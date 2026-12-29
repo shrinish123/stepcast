@@ -2884,7 +2884,7 @@ mod tests {
     fn many_addresses_never_push_a_secret_out_of_memory() {
         let mut r = Redactor::new();
         let mut login = json!({"requestId": "1", "request": {"url": "https://a.test/login", "method": "POST", "headers": {"Content-Type": "application/json"}, "postData": "{\"password\": \"tangerine-otter-42\"}"}});
-        r.redact_cdp_event("Network.requestWillBeSent", &mut login);
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut login);
         let mut first = json!({"X-Real-IP": "49.36.17.201"});
         r.redact_headers(&mut first);
         // A body that lists many clients, and many requests that name others.
@@ -2892,7 +2892,7 @@ mod tests {
             .map(|i| json!({"client_ip": format!("49.36.{}.{}", i / 250, i % 250 + 1)}))
             .collect();
         let mut body = json!({"requestId": "2", "body": json!({"rows": rows}).to_string(), "base64Encoded": false, "mimeType": "application/json"});
-        r.redact_cdp_event("Network.responseBody", &mut body);
+        let _ = r.redact_cdp_event("Network.responseBody", &mut body);
         for i in 0..1100 {
             let mut h = json!({"X-Real-IP": format!("49.37.{}.{}", i / 250, i % 250 + 1)});
             r.redact_headers(&mut h);
