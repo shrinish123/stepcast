@@ -167,6 +167,15 @@ impl Default for SecretMemory {
     }
 }
 
+/// Which values a search finds: all, all but those only WebSocket messages
+/// gave, or those only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tiers {
+    All,
+    Ordinary,
+    Frames,
+}
+
 /// The last [`GRAM`] bytes of every value of both tiers, hashed into a bit
 /// table: where the [`GRAM`] bytes before a position of a text are not in it,
 /// no value ends there. Other bytes may share a bit (and cost a look), but a
@@ -553,6 +562,26 @@ impl SecretMemory {
     /// was replaced, and how many masks were put in.
     pub fn mask_in(&mut self, text: &str, mask: &str) -> (Option<String>, usize) {
         let spans = self.spans(text, false);
+        Self::masked(text, mask, spans)
+    }
+
+    /// [`SecretMemory::mask_in`] for the first reading of an entry: the
+    /// values only WebSocket messages gave are not masked there, so the
+    /// rules read the text as they would without them, and are only
+    /// counted (the third number), for the second reading to mask over the
+    /// text as it came ([`super::Redactor::entry`]).
+    pub fn mask_in_first(&mut self, text: &str, mask: &str) -> (Option<String>, usize, usize) {
+        let spans = self.spans_of(text, false, Tiers::Ordinary);
+        let from_frames = if self.frames.values.is_empty() {
+            0
+        } else {
+            self.spans_of(text, false, Tiers::Frames).len()
+        };
+        let (out, hits) = Self::masked(text, mask, spans);
+        (out, hits, from_frames)
+    }
+
+    fn masked(text: &str, mask: &str, spans: Vec<Range<usize>>) -> (Option<String>, usize) {
         if spans.is_empty() {
             return (None, 0);
         }
@@ -575,6 +604,10 @@ impl SecretMemory {
     }
 
     fn spans(&mut self, text: &str, merge: bool) -> Vec<Range<usize>> {
+        self.spans_of(text, merge, Tiers::All)
+    }
+
+    fn spans_of(&mut self, text: &str, merge: bool, tiers: Tiers) -> Vec<Range<usize>> {
         if self.known.is_empty() {
             return Vec::new();
         }
@@ -587,13 +620,24 @@ impl SecretMemory {
             .update(&self.settled, &self.recent, &self.added, &self.frames);
         let mut stretches = std::mem::take(&mut self.stretches);
         self.filter.stretches(text.as_bytes(), &mut stretches);
-        self.settled.search(text, &stretches, &mut budget, &mut found);
-        self.recent.search(text, &stretches, &mut budget, &mut found);
-        self.added.search(text, &stretches, &mut budget, &mut found);
-        self.frames.search(text, &stretches, &mut budget, &mut found);
+        if tiers != Tiers::Frames {
+            self.settled.search(text, &stretches, &mut budget, &mut found);
+            self.recent.search(text, &stretches, &mut budget, &mut found);
+            self.added.search(text, &stretches, &mut budget, &mut found);
+        }
+        if tiers != Tiers::Ordinary {
+            self.frames.search(text, &stretches, &mut budget, &mut found);
+        }
         self.stretches = stretches;
         if found.exhausted {
-            self.find_whole_runs(text, &mut found.spans);
+            let mut runs = Vec::new();
+            self.find_whole_runs(text, &mut runs);
+            // Each run's value is of one tier or another.
+            found.spans.extend(runs.into_iter().filter(|span| match tiers {
+                Tiers::All => true,
+                Tiers::Ordinary => !self.frames_only.contains(&text[span.clone()]),
+                Tiers::Frames => self.frames_only.contains(&text[span.clone()]),
+            }));
         }
         let mut found = found.spans;
         // Leftmost first, and the longest of those that start at the same place.

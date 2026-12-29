@@ -1042,9 +1042,12 @@ impl Redactor {
             let (last, _) = self.memory.mask_in(&cur, MASK);
             return Some(last.unwrap_or(cur));
         }
-        let (first, hits) = self.memory.mask_in(text, MASK);
+        // Values only WebSocket messages gave are left to the second
+        // reading, which masks them over the text as it came: masked here,
+        // they could keep a rule from reading what it reads without them.
+        let (first, hits, from_frames) = self.memory.mask_in_first(text, MASK);
         self.count += hits;
-        self.hits_seen += hits;
+        self.hits_seen += hits + from_frames;
         let out = passes(self, first.as_deref().unwrap_or(text));
         out.or(first)
     }
