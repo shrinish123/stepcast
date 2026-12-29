@@ -997,7 +997,7 @@ mod tests {
         let named = avif_with(
             &[b"av01"],
             b"SECRETNAME1",
-            &[nclx.clone()],
+            std::slice::from_ref(&nclx),
             &[],
             &[iso_box(b"free", b"SECRETFREE1"), iso_box(b"skip", b"SECRETSKIP1")],
         );
