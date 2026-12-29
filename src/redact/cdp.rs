@@ -588,6 +588,11 @@ fn aligned_pieces(read: &str, now: &str) -> Option<Vec<(Range<usize>, Range<usiz
     if read == now {
         return Some(vec![(0..read.len(), 0..now.len())]);
     }
+    // A mask written in the string as it came cannot be told from one a
+    // pass put there.
+    if read.contains(MASK) {
+        return None;
+    }
     let pieces: Vec<&str> = now.split(MASK).collect();
     let last = pieces.len() - 1;
     // Where each piece starts in `read`, placed as far left as it goes...
@@ -3326,6 +3331,8 @@ mod tests {
         let read = "b ab   bba ";
         let now = "[redacted]b [redacted][redacted]";
         assert!(super::aligned_pieces(read, now).is_none());
+        // Nor is one with a mask written in it as it came.
+        assert!(super::aligned_pieces("[redacted]ab[", "[redacted][redacted][").is_none());
         // Lined up only one way, it is lined up.
         let pieces = super::aligned_pieces("token abc ok", "token [redacted] ok").unwrap();
         assert_eq!(pieces, vec![(0..6, 0..6), (9..12, 16..19)]);
