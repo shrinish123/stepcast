@@ -961,8 +961,8 @@ mod tests {
         );
         assert!(!out.contains("ZXlKaGJHY2lPaUpTVXpJMU5pSjk"), "{out}");
         let mut response = json!({"requestId": "1", "response": {"status": 101,
-            "headers": {"Sec-WebSocket-Protocol": format!("header-eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9")},
-            "requestHeaders": {"sec-websocket-protocol": format!("graphql-ws,header-eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9")}}});
+            "headers": {"Sec-WebSocket-Protocol": "header-eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9"},
+            "requestHeaders": {"sec-websocket-protocol": "graphql-ws,header-eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9"}}});
         let _ = r.redact_cdp_event("Network.webSocketHandshakeResponseReceived", &mut response);
         assert!(!response.to_string().contains("eyJob3N0IjogInguYXBwc3luYy1hcGkudXMtZWFzdC0xLmFtYXpvbmF3cy5jb20iLCAiQXV0aG9yaXphdGlvbiI6ICJleUpoYkdjaU9pSklVekkxTmlKOS5leUp6ZFdJaU9pSXhJbjAuYzJsblgyRmlZMlJsWmpFeU16USJ9"), "{response}");
     }

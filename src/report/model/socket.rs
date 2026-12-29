@@ -574,7 +574,7 @@ mod tests {
             entry["comment"]
                 .as_str()
                 .unwrap()
-                .contains("2 more messages were left out"),
+                .contains("2 messages past the first 1,000 of this socket"),
             "{entry}"
         );
         let network = crate::report::panels::network(&rec);
