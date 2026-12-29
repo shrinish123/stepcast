@@ -565,3 +565,29 @@ test('the same events at the same times give the screenshot at the same point', 
   assert.deepEqual(run(), first);
   assert.equal(first[0].ms, 30 + 70 + 250 + NETWORK_QUIET_MS);
 });
+
+test('a screenshot is overtaken only by a step of another action, more than SAME_ACTION_MS after it was asked for', () => {
+  const { s, clock } = settler();
+  // Typing, then a click on the submit button, and the submit it makes.
+  const marks = [];
+  s.hooks.shoot = () => marks.push(s.overtaken());
+  s.step({ t: clock.now(), kind: 'input' });
+  clock.advance(200);
+  s.step({ t: clock.now(), kind: 'click' });
+  // The click took the input's screenshot; the submit is the click's own action.
+  assert.equal(marks.length, 1);
+  clock.advance(10);
+  s.step({ t: clock.now(), kind: 'submit' });
+  assert.equal(marks[0](), false, 'the submit is part of the click: the input\'s screenshot is not overtaken');
+  // Tab, then Enter: Enter's click comes within SAME_ACTION_MS of the typing it took the screenshot of.
+  clock.advance(SAME_ACTION_MS);
+  s.step({ t: clock.now(), kind: 'input' });
+  const tabEnter = marks.at(-1);
+  clock.advance(5);
+  s.step({ t: clock.now(), kind: 'click' });
+  assert.equal(tabEnter(), false, 'a click right after is the same moment');
+  // A later step of its own, while the screenshot is still to be taken, overtakes it.
+  clock.advance(SAME_ACTION_MS + 1);
+  s.step({ t: clock.now(), kind: 'click' });
+  assert.equal(tabEnter(), true);
+});

@@ -83,7 +83,7 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     let page = ReportPage::new(&recording, &|file| shots.get(file))
         .with_replay(&recording, replay::load(session_dir))
         .with_video(&recording, found, video)
-        .with_session(&recording, &session)
+        .with_session(&session)
         .with_size_notice(&session);
 
     remove_stale_partials(session_dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, SystemTime::now());
