@@ -820,6 +820,9 @@ pub struct RecordingBuilder {
     body_hashes: std::collections::HashSet<u64>,
     /// Open `console.group`s.
     group_depth: usize,
+    /// When each group opened or closed, and the depth from then on, for the
+    /// page's own entries, which arrive after.
+    group_changes: Vec<(Millis, usize)>,
     /// Wire headers that came before their request, by request ID.
     early_wire: HashMap<String, (Option<Headers>, Option<Headers>)>,
     /// The tab's top frame, once a top-frame navigation names it.
@@ -1185,6 +1188,7 @@ impl RecordingBuilder {
                     // Closing a group has nothing to show, nor has a profile without a name.
                     "endGroup" => {
                         self.group_depth = self.group_depth.saturating_sub(1);
+                        self.group_changed(t);
                         return;
                     }
                     "profile" | "profileEnd" if args.is_empty() => return,
@@ -1211,6 +1215,7 @@ impl RecordingBuilder {
                 if kind == "startGroup" || kind == "startGroupCollapsed" {
                     // A flood of groups never closed nests no deeper than this.
                     self.group_depth = (self.group_depth + 1).min(32);
+                    self.group_changed(t);
                 }
             }
             "Runtime.exceptionThrown" => {
@@ -1672,6 +1677,13 @@ impl RecordingBuilder {
         self.console(at, ConsoleLevel::Log, ConsoleSource::Custom, message, extra);
     }
 
+    fn group_changed(&mut self, at: Millis) {
+        // As many as there are messages listed; past that the depth stays.
+        if self.group_changes.len() < 2 * LISTED_CONSOLE {
+            self.group_changes.push((at, self.group_depth));
+        }
+    }
+
     fn console(
         &mut self,
         at: Millis,
@@ -1759,7 +1771,7 @@ impl RecordingBuilder {
                 });
             }
         }
-        order_custom_messages(rec);
+        order_custom_messages(rec, &mut self.group_changes);
         // Stable sort keeps screenshots after the step they follow when times tie.
         rec.timeline.sort_by(|a, b| a.at().total_cmp(&b.at()));
         fold_page_changes(&mut rec.timeline);
@@ -1850,10 +1862,10 @@ pub const MAX_VIA: usize = 10;
 /// Puts the page's own entries among the console messages where they were
 /// posted: they are read about a second later (extension/content/custom-log.js),
 /// so they arrive after what was logged meanwhile. The other messages keep
-/// their order, and the timeline's indexes follow. Each entry is nested as the
-/// message after it is, so it is inside the console group it stands in and
-/// never ends one for the messages that follow.
-fn order_custom_messages(rec: &mut Recording) {
+/// their order, and the timeline's indexes follow. Each entry is nested as deep
+/// as the groups open when it was posted (`group_changes`), also as the first
+/// or last thing in a group.
+fn order_custom_messages(rec: &mut Recording, group_changes: &mut [(Millis, usize)]) {
     if !rec.console.iter().any(|m| m.source == ConsoleSource::Custom) {
         return;
     }
@@ -1881,12 +1893,11 @@ fn order_custom_messages(rec: &mut Recording) {
             *index = moved_to[*index];
         }
     }
-    let mut depth = 0;
-    for message in rec.console.iter_mut().rev() {
+    group_changes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for message in &mut rec.console {
         if message.source == ConsoleSource::Custom {
-            message.depth = depth;
-        } else {
-            depth = message.depth;
+            let before = group_changes.partition_point(|(at, _)| *at <= message.at);
+            message.depth = before.checked_sub(1).map_or(0, |i| group_changes[i].1);
         }
     }
 }
@@ -2939,6 +2950,46 @@ pub(crate) mod tests {
                 ("inside", 1),
                 ("b", 1),
                 ("outside", 0),
+                ("after", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_last_or_alone_in_a_console_group_stays_inside_it() {
+        let log = |t: f64, kind: &str, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": kind, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let custom = |t: f64, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "stepcast": {"custom": "log"}, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let rec = build(&[
+            log(10.0, "startGroupCollapsed", "first"),
+            log(20.0, "log", "a"),
+            log(40.0, "endGroup", ""),
+            log(50.0, "startGroupCollapsed", "second"),
+            log(70.0, "endGroup", ""),
+            log(80.0, "log", "after"),
+            custom(30.0, "last of the first"),
+            custom(60.0, "all of the second"),
+        ]);
+        let nesting: Vec<_> = rec.console.iter().map(|m| (m.text.as_str(), m.depth)).collect();
+        assert_eq!(
+            nesting,
+            [
+                ("first", 0),
+                ("a", 1),
+                ("last of the first", 1),
+                ("second", 0),
+                ("all of the second", 1),
                 ("after", 0),
             ]
         );
