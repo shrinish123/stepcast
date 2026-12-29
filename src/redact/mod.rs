@@ -368,8 +368,7 @@ impl Redactor {
     /// with the secret-key-shaped words masked too in an event with an AWS
     /// access key ID, as the AWS pass at the end of the event masks them: a
     /// mask put in the middle of one would leave it too short to be found.
-    /// The words are read in `base` (as that pass reads the entry) and in
-    /// `text` as it came (where a mask of `base` may have cut one).
+    /// The words are read in `base`, as that pass reads the entry.
     /// Remembered as that pass's are.
     fn with_aws_words(&mut self, text: &str, base: &str, masked: Option<String>) -> Option<String> {
         let masked = masked?;
@@ -377,7 +376,7 @@ impl Redactor {
             return Some(masked);
         }
         let words = self.aws_words_masked(base);
-        let mut out = match text::masked_ranges(text, &masked)
+        let out = match text::masked_ranges(text, &masked)
             .and_then(|extra| text::with_masks(text, &words, extra))
         {
             Some(both) => both,
@@ -385,13 +384,6 @@ impl Redactor {
             // rules and the AWS pass mask (the pass's own masks are lost).
             None => words,
         };
-        let raw = self.aws_words_masked(text);
-        if raw != text
-            && let Some(more) =
-                text::masked_ranges(text, &raw).and_then(|extra| text::with_masks(text, &out, extra))
-        {
-            out = more;
-        }
         Some(out)
     }
 
@@ -1052,9 +1044,8 @@ impl Redactor {
     /// Inside an event or JSON value that holds an AWS access key ID, their
     /// texts are masked again after ([`Redactor::mask_aws_secrets`]),
     /// remembering what that finds: the masks the second reading adds there
-    /// come with the secret-key-shaped words masked whole, as read in the
-    /// first reading's output and in the text as it came
-    /// ([`Self::with_aws_words`]), so none is cut short.
+    /// come with the secret-key-shaped words of the first reading's output
+    /// masked whole ([`Self::with_aws_words`]), so none is cut short.
     ///
     /// So an entry never shows what the first reading hides, and the memory
     /// learns what it always did. Texts met without a remembered value, most
@@ -1130,8 +1121,7 @@ impl Redactor {
         // (`mask_aws_secrets`), remembering what that finds: a mask the
         // second reading adds in the middle of a secret-key-shaped word
         // would leave it too short to be found there, so those words are
-        // masked whole, read in the first reading's output and in the text
-        // as it came.
+        // masked whole, as read in the first reading's output.
         let merged = match self.aws_event {
             true => self.with_aws_words(text, &base, merged.filter(|out| *out != base)),
             false => merged,
