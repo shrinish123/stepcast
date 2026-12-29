@@ -167,7 +167,7 @@ enum Kept {
     /// the event remembers there.
     AwsWord,
     /// Apart, with the other values of WebSocket messages
-    /// ([`SecretMemory::remember_reading_frames`]).
+    /// ([`SecretMemory::remember_from_frames`]).
     Frames,
 }
 
@@ -363,7 +363,7 @@ impl Redactor {
     }
 
     /// Runs `read` on a WebSocket message: what it masks is remembered apart,
-    /// with a budget of its own ([`SecretMemory::remember_reading_frames`]), so
+    /// with a budget of its own ([`SecretMemory::remember_from_frames`]), so
     /// the messages of a chatty socket never push out what the rest of the
     /// session made remembered.
     pub(super) fn reading_frame<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
@@ -709,7 +709,7 @@ impl Redactor {
                 match kept {
                     Kept::AwsWord => self.memory.remember(&value, recall),
                     Kept::Apart => self.memory.remember_added(&value, recall),
-                    Kept::Frames => self.memory.remember_reading_frames(&value, recall),
+                    Kept::Frames => self.memory.remember_from_frames(&value, recall),
                 };
             }
         }
