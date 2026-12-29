@@ -105,10 +105,33 @@ test('Esc closes the request details from anywhere in the pane, after a search b
 });
 
 test('details the reader opens get a history entry, so Back closes them', () => {
-  assert.match(js, /if \(opening && !byAddress\) \{\n\s*try \{\n\s*history\.pushState\(\{ \.\.\.history\.state, details: true \}/);
-  assert.match(js, /addEventListener\('popstate', \(\) => \{\n\s*if \(state\.selected && !history\.state\?\.details\) closeDetails\(false\);/);
-  // Covering the list, they take the focus from the row hidden under them.
-  assert.match(js, /if \(opening && covers\(\)\) pane\.querySelector\('\.dt-pane-back'\)\?\.focus/);
+  const select = js.slice(js.indexOf('function select(r, { byAddress = false } = {})'), js.indexOf('/** How the details were opened'));
+  // A stale request in the address goes before the entry is pushed, so Back never reveals it.
+  const drop = select.indexOf("if (r && !byAddress && /^#(request|console)-\\d+$/.test(location.hash)) setParams({}, true);");
+  const push = select.indexOf('history.pushState({ ...history.state, details: r.row.id }');
+  assert.ok(drop > 0 && push > drop, 'the stale hash is dropped before the push');
+  assert.ok(select.indexOf("history.scrollRestoration = 'manual'") < push, 'Back keeps the page where it is');
+  // Only the details' own entry closes them; a link's details close when Back leaves its address.
+  assert.match(js, /if \(pushed && !history\.state\?\.details\) \{\n\s*pushed = false;/);
+  assert.match(js, /if \(openedBy === 'address' && state\.selected && location\.hash !== `#\$\{state\.selected\.row\.id\}`\) closeDetails\(false\);/);
+  // Another pane shown: the entry goes, so Back there does something.
+  assert.match(js, /if \(paneBox\.hidden\) leaveEntry\(\);/);
+  // A reload on the entry shows the details again.
+  assert.match(js, /requests\.find\(\(x\) => x\.row\.id === history\.state\.details\)/);
+  // Covering the list, they take the focus from the row hidden under them: when opened, on arrow keys, and when the divider makes them cover it.
+  assert.match(js, /if \(opening && covers\(\)\) focusBack\(\);/);
+  assert.match(js, /if \(covers\(\)\) focusBack\(\);\n\s*else rows\.nodeOf/);
+  assert.match(js, /if \(now && !covered && state\.selected && list\.contains\(document\.activeElement\)\) focusBack\(\);/);
+});
+
+test('Enter or Space on a request row opens its details', () => {
+  assert.match(js, /if \(\(event\.key === 'Enter' \|\| event\.key === ' '\) && event\.target\.matches\('\[role="row"\]'\) && event\.target\.item\) \{\n\s*event\.preventDefault\(\);\n\s*if \(event\.target\.item !== state\.selected\) select\(event\.target\.item\);/);
+});
+
+test('the console count shows at every width and stays announced', () => {
+  assert.doesNotMatch(css, /\.dt-band \.dt-shown[^{]*\{[^}]*display: none/);
+  assert.match(css, /\.dt-root\[data-stepcast-panel="console"\] \.dt-band \.dt-shown \{ position: static;/);
+  assert.match(js, /const shown = el\('span', \{ class: 'dt-shown num', 'aria-live': 'polite' \}\);[\s\S]*const shown = el\('span', \{ class: 'dt-shown num', 'aria-live': 'polite' \}\);/);
 });
 
 test('the narrow-screen box is for screens only, not print', () => {

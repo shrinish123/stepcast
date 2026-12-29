@@ -377,6 +377,11 @@
     .devtools-tabs { scrollbar-width: thin; }
     .devtools-tabs > button { gap: 4px; padding: 0 7px; font-size: 13px; }
   }
+  /* A 320 px phone: closer still, so every tab fits without scrolling. */
+  @container devtools (max-width: 300px) {
+    .devtools-tabs > button { gap: 3px; padding: 0 5px; font-size: 12px; }
+    .devtools-tabs .chip { height: 18px; padding: 0 5px; font-size: 11px; }
+  }
   /* Stacked, the panel is below the player already. */
   @media (max-width: 1099px) {
     .devtools-widen { display: none; }

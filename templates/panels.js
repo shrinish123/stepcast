@@ -179,7 +179,7 @@
   // <virtual-list> (extension/test/virtual-list.test.js)
   const OVERSCAN = 12;
 
-  function virtualList({ build, estimate, measure = false, keep = () => false, active = () => null }) {
+  function virtualList({ build, estimate, measure = false, keep = () => false, active = () => null, covered: coveredBy = null }) {
     const space = el('div', { class: 'dt-vspace', role: 'rowgroup' });
     const current = el('div', { class: 'sync-current', hidden: true, 'aria-hidden': 'true' });
     const veil = el('div', { class: 'sync-veil', hidden: true, 'aria-hidden': 'true' });
@@ -433,8 +433,9 @@
         for (let pass = 0; pass < 4; pass += 1) {
           const [from, to] = viewport();
           const height = to - from;
-          // Sticky bars above the list cover its top part.
-          const covered = Math.min(height / 3, 80);
+          // Sticky bars above the list cover its top part: as high as the
+          // list says they are, or a guess.
+          const covered = Math.min(height / 2, coveredBy ? coveredBy() : Math.min(height / 3, 80));
           if (align === 'nearest' && tops[i] >= from + covered && tops[i + 1] <= to) return;
           let target;
           if (align === 'nearest') target = tops[i] < from + covered ? tops[i] - covered : tops[i + 1] - height;
@@ -1191,7 +1192,7 @@
     // Only the rows in sight are in the page (virtualList): sort, filter
     // and search work on the requests, and the list draws what they leave.
     const head = el('div', { class: 'dt-row dt-head', role: 'row', 'aria-rowindex': '1' }, headCells);
-    const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25, active: () => state.selected });
+    const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25, active: () => state.selected, covered: () => toolbar.offsetHeight + head.offsetHeight });
     // A pane narrower than the columns scrolls sideways, as DevTools does:
     // the pane itself, so the bar is at its bottom edge, and the header row
     // (which stays in sight on scrolling down) moves with the rows.
@@ -1402,6 +1403,13 @@
     // Up and Down step through the rows shown, Home and End go to the ends;
     // the row stepped to has focus (one row of the grid is in the tab order).
     list.addEventListener('keydown', (event) => {
+      // Enter or Space on a row opens its details, as a click does.
+      if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[role="row"]') && event.target.item) {
+        event.preventDefault();
+        if (event.target.item !== state.selected) select(event.target.item);
+        else if (covers()) focusBack();
+        return;
+      }
       const moves = { ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity };
       if (!(event.key in moves) || event.target.closest('input, select, textarea, button, a')) return;
       if (view.length === 0) return;
@@ -1413,7 +1421,9 @@
       select(view[next]);
       rows.scrollToIndex(next, 'nearest');
       rows.render();
-      rows.nodeOf(view[next])?.focus({ preventScroll: true });
+      // Covered by the details, the row is out of sight: focus stays on them.
+      if (covers()) focusBack();
+      else rows.nodeOf(view[next])?.focus({ preventScroll: true });
     });
 
     // Detail pane.
@@ -1434,9 +1444,13 @@
      */
     function select(r, { byAddress = false } = {}) {
       const opening = r && !state.selected;
+      // The reader's choice replaces a request the address pointed to, so
+      // Back or a reload never brings that one back.
+      if (r && !byAddress && /^#(request|console)-\d+$/.test(location.hash)) setParams({}, true);
       markSelected(state.selected, false);
       state.selected = r;
       if (!r) {
+        openedBy = null;
         pane.hidden = true;
         split.classList.remove('open');
         return;
@@ -1445,22 +1459,83 @@
       pane.hidden = false;
       split.classList.add('open');
       drawPane(r);
-      if (opening && !byAddress) {
+      if (byAddress) {
+        openedBy = 'address';
+      } else if (opening) {
+        openedBy = 'reader';
         try {
-          history.pushState({ ...history.state, details: true }, '', location.href);
+          // Back closes them where the page is, rather than scrolling it.
+          history.scrollRestoration = 'manual';
+          history.pushState({ ...history.state, details: r.row.id }, '', location.href);
+          pushed = true;
         } catch {
           // A page that may not change its address: Back leaves it, as before.
         }
+      } else if (pushed) {
+        // Another row in the same details: a reload shows that one.
+        history.replaceState({ ...history.state, details: r.row.id }, '');
       }
       // Covering the list (a narrow panel), the details take the focus from the row under them.
-      if (opening && covers()) pane.querySelector('.dt-pane-back')?.focus({ preventScroll: true });
+      if (opening && covers()) focusBack();
     }
+    /** How the details were opened: by the address (a link) or by the reader, who got a history entry. */
+    let openedBy = null;
+    /** Whether the current history entry is the one the details added. */
+    let pushed = false;
+    /** The next popstate is the details' own entry being left by the page itself. */
+    let ownPop = false;
     /** Whether the details cover the list: a panel too narrow for both (panels.css, 420 px). */
     const covers = () => root.clientWidth > 0 && root.clientWidth < 420;
-    // Back from the details' entry closes them.
-    window.addEventListener('popstate', () => {
-      if (state.selected && !history.state?.details) closeDetails(false);
-    });
+    const focusBack = () => pane.querySelector('.dt-pane-back')?.focus({ preventScroll: true });
+    // Dragging the divider until the details cover the list: they take the focus from the row under them.
+    let covered = false;
+    new ResizeObserver(() => {
+      const now = covers();
+      if (now && !covered && state.selected && list.contains(document.activeElement)) focusBack();
+      covered = now;
+    }).observe(root);
+    /** Leaves the details' history entry without closing anything (the page went back itself). */
+    const leaveEntry = () => {
+      if (!pushed) return;
+      pushed = false;
+      // A link may have added an entry on top of the details' one meanwhile: that one stays.
+      if (!history.state?.details) return;
+      ownPop = true;
+      history.back();
+    };
+    // Back from the details' entry closes them; Back from a link's address
+    // closes the details that link opened. Any other Back is not theirs.
+    const onHistory = () => {
+      if (ownPop) {
+        ownPop = false;
+        history.scrollRestoration = 'auto';
+        return;
+      }
+      if (pushed && !history.state?.details) {
+        pushed = false;
+        history.scrollRestoration = 'auto';
+        if (state.selected) closeDetails(false);
+        return;
+      }
+      if (openedBy === 'address' && state.selected && location.hash !== `#${state.selected.row.id}`) closeDetails(false);
+      // Back onto the details' own entry when they no longer show (a link
+      // was followed from them): they show again, in their pane, rather
+      // than the press doing nothing.
+      const again = typeof history.state?.details === 'string' && !state.selected
+        ? requests.find((x) => x.row.id === history.state.details) : null;
+      if (again) {
+        window.stepcast?.selectPane(paneBox.id);
+        select(again, { byAddress: true });
+        openedBy = 'reader';
+        pushed = true;
+      }
+    };
+    window.addEventListener('popstate', onHistory);
+    window.addEventListener('hashchange', onHistory);
+    // Another pane shown: the details' entry goes, so Back there is not a press that does nothing.
+    new MutationObserver(() => {
+      if (paneBox.hidden) leaveEntry();
+    }).observe(paneBox, { attributes: true, attributeFilter: ['hidden'] });
 
     /** Closes the details, focus back on the row; `pop` leaves their history entry. */
     function closeDetails(pop = true) {
@@ -1478,7 +1553,7 @@
         node.tabIndex = 0;
         node.focus({ preventScroll: true });
       }
-      if (pop && history.state?.details) history.back();
+      if (pop) leaveEntry();
     }
 
     function drawPane(r) {
@@ -1677,6 +1752,15 @@
     showFilters();
     apply();
     playback = followPlayback(paneBox, rows, (r) => r.row.at, () => state.sort === 'at' && !state.desc);
+    // A reload on the details' own entry shows them again, and Back still closes them.
+    const reopened = typeof history.state?.details === 'string' && !/^#request-\d+$/.test(location.hash)
+      ? requests.find((x) => x.row.id === history.state.details) : null;
+    if (reopened) {
+      select(reopened, { byAddress: true });
+      openedBy = 'reader';
+      pushed = true;
+      history.scrollRestoration = 'manual';
+    }
     return {
       reveal(id) {
         const r = requests.find((x) => x.row.id === id);
@@ -1913,7 +1997,7 @@
     }
     // Only the messages in sight are in the page; heights are measured, as
     // a message can be several lines, and grows when an object or stack opens.
-    const messages = virtualList({ build: (group) => (group.event ? buildEvent(group) : buildEntry(group)), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected, active: () => all.find((g) => g.selected) ?? null });
+    const messages = virtualList({ build: (group) => (group.event ? buildEvent(group) : buildEntry(group)), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected, active: () => all.find((g) => g.selected) ?? null, covered: () => toolbar.offsetHeight });
     const log = el('div', { class: 'dt-log', role: 'grid', 'aria-label': 'Console messages', 'aria-readonly': 'true' }, messages.element);
     root.replaceChildren(toolbar, log);
     const byId = new Map();

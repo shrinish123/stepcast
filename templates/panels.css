@@ -292,7 +292,10 @@
   .dt-toolbar-stack .dt-chip[data-type="all"]::after { content: ""; position: absolute; right: -9px; top: 4px; bottom: 4px; width: 1px; background: var(--color-outline-variant); }
   @container (max-width: 879px) {
     .dt-band { gap: 8px; padding: 0 8px 0 12px; }
-    .dt-band .dt-shown, .dt-band .dt-har-label { display: none; }
+    /* The count stays announced (visually hidden above), and the network
+       table's header says it; the console has no header, so its band shows it. */
+    .dt-band .dt-har-label { display: none; }
+    .dt-root[data-stepcast-panel="console"] .dt-band .dt-shown { position: static; width: auto; height: auto; overflow: visible; clip-path: none; font-size: 12px; }
     .dt-toolbar-stack > .dt-chips { gap: 6px; padding: 8px 12px; }
     .dt-toolbar .dt-chip { height: 28px; padding: 0 10px; font-size: 13px; }
   }
