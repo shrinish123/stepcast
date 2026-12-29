@@ -10,7 +10,11 @@
 //!   driving licence, bank account and IBAN numbers, and wallet seed phrases.
 //! - Some keys hold a secret only when the value has its shape: card numbers
 //!   (Luhn) under `card` or `number`, PANs under `pan…`, Aadhaar virtual ids
-//!   under `vid` ([`may_hold_shaped_secret`]).
+//!   under `vid`, and public IP addresses under `ip`, `client_ip` and the
+//!   like ([`may_hold_shaped_secret`]).
+//! - Headers that pass on the address of the machine (`X-Forwarded-For`,
+//!   `X-Client-IP`, `Forwarded`, `Via`) have its public addresses masked
+//!   ([`is_address_header`]); private and local ones are kept.
 //! - Facts about a secret are kept: its type, length, strength, policy, mode,
 //!   name, URL or expiry (`passwordStrength`, `secretName`, `token_expires_at`).
 //! - Names are matched after normalizing (`api-Key`, `api_key`, `apiKey` are
@@ -21,6 +25,7 @@
 //!   mask `publicKey`, `queryKey`, `sortKey`, `issueKey`, `storageKey` and many
 //!   other ordinary fields. Secret kinds of key are listed by name instead.
 
+use super::address;
 use super::memory::Recall;
 use aho_corasick::AhoCorasick;
 use regex::{Regex, RegexSet, SetMatches};
@@ -167,6 +172,7 @@ pub fn may_hold_secret(name: &str, context: KeyContext) -> bool {
     is_card_key(&key)
         || key.starts_with("pan")
         || key == "vid"
+        || is_address_key(&key)
         || is_sensitive_normalized(&key, context)
         || has_sensitive_bracket(name, context)
 }
@@ -463,7 +469,49 @@ fn is_card_key(key: &str) -> bool {
 /// (16 digits; a `vid` is more often a video id). See [`is_shaped_secret`].
 pub fn may_hold_shaped_secret(name: &str) -> bool {
     let key = normalize(name);
-    is_card_key(&key) || key.starts_with("pan") || key == "vid"
+    is_card_key(&key) || key.starts_with("pan") || key == "vid" || is_address_key(&key)
+}
+
+/// Keys, normalized, whose values are the IP address of someone's machine:
+/// `ip`, `client_ip`, `userIp`, `remote_addr`, `ip_address`, `x-forwarded-for`.
+/// Their values are masked only when they hold a public address.
+fn is_address_key(key: &str) -> bool {
+    const ENDINGS: [&str; 22] = [
+        "clientip",
+        "userip",
+        "remoteip",
+        "realip",
+        "sourceip",
+        "srcip",
+        "originip",
+        "originatingip",
+        "visitorip",
+        "viewerip",
+        "publicip",
+        "connectingip",
+        "ipaddr",
+        "ipaddress",
+        "ipv4",
+        "ipv6",
+        "forwardedfor",
+        "remoteaddr",
+        "remoteaddress",
+        "clientaddr",
+        "clientaddress",
+        "proxyorigin",
+    ];
+    matches!(key, "ip" | "xip" | "myip") || ENDINGS.iter().any(|ending| key.ends_with(ending))
+}
+
+/// Headers that pass on the address of the machine a request came from, as
+/// proxies and CDNs add them: `X-Forwarded-For`, `X-Real-IP`, `X-Client-IP`,
+/// `True-Client-IP`, `CF-Connecting-IP`, `Forwarded`, `X-Proxy-Origin`,
+/// `X-Originating-IP`, `X-Cluster-Client-IP`, `Via` (whose hops may be
+/// addresses). Their public addresses are masked ([`address`]), the rest of
+/// the value is kept.
+pub fn is_address_header(name: &str) -> bool {
+    let key = normalize(name);
+    is_address_key(&key) || key.contains("forwarded") || key == "via"
 }
 
 /// Whether `value` is a secret of the shape its key may hold ([`may_hold_shaped_secret`]).
@@ -474,6 +522,7 @@ pub fn is_shaped_secret(name: &str, value: &str) -> bool {
     (is_card_key(&key) && (is_card_number(value) || is_piped_card(value)))
         || (key.starts_with("pan") && (is_pan(value) || is_card_number(value)))
         || (key == "vid" && digits_in_groups(value).is_some_and(|digits| digits == 16))
+        || (is_address_key(&key) && address::holds_public_address(value))
 }
 
 /// Longest value searched for a card number between `|` separators. Paytm's
@@ -662,7 +711,7 @@ impl KeyFacts {
             counter: key.ends_with("tokens"),
             authorization: key.ends_with("authorization") || key == "auth",
             sensitive: has_sensitive_bracket(name, context) || is_sensitive_normalized(&key, context),
-            shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid",
+            shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid" || is_address_key(&key),
             ordinary: ["pwd", "sid"].into_iter().find(|ordinary| key == *ordinary),
         }
     }

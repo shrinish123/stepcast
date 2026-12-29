@@ -9,10 +9,13 @@
 //! 4. URLs, of any scheme, including connection strings, and relative URLs
 //!    with a query or fragment (`/login?next=…`);
 //! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own
-//!    (`card_spans`): 13 to 19 digits in whole groups joined by spaces or
-//!    dashes, that pass the Luhn check and start as a card network's do (2,
-//!    3, 4, 5 or 6; a millisecond timestamp starts with 1), also with more
-//!    digits before or after them (an expiry, a CVV) and glued to letters;
+//!    (`card_spans`): 13 to 19 digits in one run or in the groups cards are
+//!    printed in (4-4-4-4, 4-6-5), joined by the same space or dash
+//!    throughout, that pass the Luhn check and start as a card network's do
+//!    (2, 3, 4, 5 or 6; a millisecond timestamp starts with 1), also with
+//!    more digits before or after them (an expiry, a CVV) and glued to
+//!    letters; never digits of a decimal number (`13.41`), as SVG paths and
+//!    CSS are full of them;
 //! 6. JSON hidden in an encoding: base64 (`eyJ…`, `ew0K…`) and percent
 //!    encoding (`%7B%22…`), opened and masked whole if anything inside is
 //!    secret;
@@ -119,19 +122,23 @@ pub(super) enum TextKind {
     HeaderValue,
 }
 
-/// The spans of `text` that hold a card number: a window of whole digit
-/// groups of 13 to 19 digits that passes the Luhn check and starts as a card
+/// The spans of `text` that hold a card number, written as cards are: 13 to
+/// 19 digits in one run, or in the groups card networks print (4-4-4-4,
+/// 4-6-5 for American Express, 4-6-4 for Diners, 4-4-4-4-3 for 19 digits,
+/// 4-4-4 and a shorter last group for 13 to 15), all joined by the same
+/// separator: one run of white space (spaces, tabs, line breaks, no-break
+/// and thin spaces), one `-`, or, as forms and URLs encode a space, one `+`
+/// or `%20`. The digits must pass the Luhn check and start as a card
 /// network's number does (Visa 4, Mastercard 51-55 and 22-27, American
-/// Express and Diners 3, Discover, RuPay and UnionPay 6). Groups are joined
-/// by any run of white space (spaces, tabs, line breaks, no-break and thin
-/// spaces) or by one `-`, `.`, `/`, `+` or `%20`. Every window of a run of
-/// groups is tried, so digits before or after the card (an expiry, a CVV, a
-/// quantity) do not hide it, and windows that pass and overlap are masked as
-/// one. Digits are told by their bytes, so a card glued to a letter of any
-/// script (`卡号4111…`, `card_4111…`) is found. One in ten windows passes
-/// the Luhn check by chance; the network's start rules out millisecond
-/// timestamps (1…). Each window is checked in constant time from sums kept
-/// as it grows, so a long run of short groups costs no more than its length.
+/// Express and Diners 3, Discover, RuPay and UnionPay 6). A group that is
+/// part of a decimal number (`13.41`, `.4111…`) is never part of a card, so
+/// numbers in SVG paths, CSS and page data (`414 1.414-5.102-5.102`), which
+/// one in ten would pass the Luhn check, are left alone. Every group of a
+/// run of groups is tried as a card's first, so digits before or after the
+/// card (an expiry, a CVV, a quantity) do not hide it, and cards that
+/// overlap are masked as one. Digits are told by their bytes, so a card
+/// glued to a letter of any script (`卡号4111…`, `card_4111…`) is found;
+/// the network's start rules out millisecond timestamps (1…).
 fn card_spans(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     // Fewer than 13 digits in all: no card. Most text stops here.
@@ -139,7 +146,7 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
         return Vec::new();
     }
     let mut spans: Vec<Range<usize>> = Vec::new();
-    let mut run = DigitRun::default();
+    let mut groups: Vec<DigitGroup> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -147,24 +154,31 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             continue;
         }
         // A run of groups starts here (the byte before is no digit).
-        run.groups.clear();
+        groups.clear();
         let mut digits = 0;
         loop {
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            run.groups.push(start..i);
+            let fraction = start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit();
+            let whole_part = bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
             digits += i - start;
-            match separator_len(bytes, i) {
-                Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => i += len,
-                _ => break,
+            let separator = separator_len(bytes, i)
+                .filter(|&len| bytes.get(i + len).is_some_and(u8::is_ascii_digit))
+                .map(|len| i..i + len);
+            groups.push(DigitGroup {
+                digits: start..i,
+                decimal: fraction || whole_part,
+                separator: separator.clone(),
+            });
+            match separator {
+                Some(separator) => i = separator.end,
+                None => break,
             }
         }
-        // A window is whole groups of 13 to 19 digits: a run of fewer
-        // digits, or of longer groups only (a long id), has none.
-        if digits >= 13 && run.groups.iter().any(|group| group.len() <= 19) {
-            run.card_windows(bytes, &mut spans);
+        if digits >= 13 {
+            card_windows(bytes, &groups, &mut spans);
         }
     }
     spans
@@ -175,9 +189,10 @@ pub(super) fn is_card_number_text(text: &str) -> bool {
     card_spans(text).first() == Some(&(0..text.len()))
 }
 
-/// How many bytes at `i` join two groups of a card number's digits: a run
-/// of white space (ASCII, no-break U+00A0, the U+2000 to U+200A spaces,
-/// U+202F, U+3000), or one `-`, `.`, `/`, `+`, or `%20`; `None` for none.
+/// How many bytes at `i` may join two groups of a card number's digits: a
+/// run of white space (ASCII, no-break U+00A0, the U+2000 to U+200A spaces,
+/// U+202F, U+3000), or one `-`, `+`, or `%20`; `None` for none. A card's
+/// groups are all joined by the same bytes ([`card_windows`]).
 fn separator_len(bytes: &[u8], i: usize) -> Option<usize> {
     let mut at = i;
     loop {
@@ -197,16 +212,99 @@ fn separator_len(bytes: &[u8], i: usize) -> Option<usize> {
         return Some(at - i);
     }
     match &bytes[i.min(bytes.len())..] {
-        [b'-' | b'.' | b'/' | b'+', ..] => Some(1),
+        [b'-' | b'+', ..] => Some(1),
         [b'%', b'2', b'0', ..] => Some(3),
         _ => None,
     }
 }
 
-/// One run of digit groups: their bytes in the text.
-#[derive(Default)]
-struct DigitRun {
-    groups: Vec<Range<usize>>,
+/// One group of digits in a run: its bytes in the text, whether it is part
+/// of a decimal number, and the separator after it, if another group follows.
+struct DigitGroup {
+    digits: Range<usize>,
+    decimal: bool,
+    separator: Option<Range<usize>>,
+}
+
+/// The lengths of the groups card networks print a number in, past the
+/// first group of 4: 16 digits as 4-4-4-4 (and 13 to 15 as 4-4-4 and a
+/// shorter group, 17 to 19 as 4-4-4-4 and one more), American Express as
+/// 4-6-5, Diners as 4-6-4.
+const CARD_GROUPINGS: [&[usize]; 9] = [
+    &[4, 4, 4, 4],
+    &[4, 4, 4, 4, 3],
+    &[4, 4, 4, 4, 2],
+    &[4, 4, 4, 4, 1],
+    &[4, 4, 4, 3],
+    &[4, 4, 4, 2],
+    &[4, 4, 4, 1],
+    &[4, 6, 5],
+    &[4, 6, 4],
+];
+
+/// Adds the span of each card number in a run of `groups` to `spans`,
+/// joining overlapping ones: from each group that starts as a card does,
+/// the group alone if it has 13 to 19 digits, or the groups after it in a
+/// card's grouping ([`CARD_GROUPINGS`]), joined by the same separator. Each
+/// group is read at most once per grouping, so a long run of groups costs
+/// no more than its length.
+fn card_windows(bytes: &[u8], groups: &[DigitGroup], spans: &mut Vec<Range<usize>>) {
+    let mut add = |span: Range<usize>| match spans.last_mut() {
+        Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
+        _ => spans.push(span),
+    };
+    for (first, group) in groups.iter().enumerate() {
+        if group.decimal || !starts_as_card(&bytes[group.digits.start..]) {
+            continue;
+        }
+        let len = group.digits.len();
+        if (13..=19).contains(&len) {
+            if passes_luhn(bytes, std::slice::from_ref(group)) {
+                add(group.digits.clone());
+            }
+            continue;
+        }
+        if len != 4 {
+            continue;
+        }
+        let Some(separator) = &group.separator else {
+            continue;
+        };
+        let separator = &bytes[separator.clone()];
+        for grouping in CARD_GROUPINGS {
+            let Some(window) = groups.get(first..first + grouping.len()) else {
+                continue;
+            };
+            let fits = window
+                .iter()
+                .zip(grouping.iter())
+                .enumerate()
+                .all(|(at, (group, &len))| {
+                    group.digits.len() == len
+                    && !group.decimal
+                    // Every separator but the last group's is the first's.
+                    && (at + 1 == grouping.len()
+                        || group.separator.as_ref().is_some_and(|s| &bytes[s.clone()] == separator))
+                });
+            if fits && passes_luhn(bytes, window) {
+                add(group.digits.start..window[window.len() - 1].digits.end);
+            }
+        }
+    }
+}
+
+/// Whether the digits of `groups`, in order, pass the Luhn check.
+fn passes_luhn(bytes: &[u8], groups: &[DigitGroup]) -> bool {
+    let mut sum = 0;
+    let mut doubled = false;
+    for group in groups.iter().rev() {
+        for &b in bytes[group.digits.clone()].iter().rev() {
+            let digit = u32::from(b - b'0');
+            sum += if doubled { luhn_doubled(digit) } else { digit };
+            doubled = !doubled;
+        }
+    }
+    sum.is_multiple_of(10)
 }
 
 /// A digit as the Luhn check doubles it.
@@ -214,52 +312,6 @@ fn luhn_doubled(digit: u32) -> u32 {
     match digit * 2 {
         d if d > 9 => d - 9,
         d => d,
-    }
-}
-
-impl DigitRun {
-    /// Adds the span of each window of whole groups that holds a card
-    /// number to `spans`, joining overlapping ones. From each group that
-    /// starts as a card does, the window grows a group at a time, keeping
-    /// the Luhn sums of its digits by the parity of their place from its
-    /// start, as they are and doubled: each window is checked in constant
-    /// time, and each digit is read at most 19 times however short the
-    /// groups.
-    fn card_windows(&self, bytes: &[u8], spans: &mut Vec<Range<usize>>) {
-        for first in 0..self.groups.len() {
-            let start = self.groups[first].start;
-            if !starts_as_card(&bytes[start..]) {
-                continue;
-            }
-            let mut plain = [0u32; 2];
-            let mut doubled = [0u32; 2];
-            let mut count = 0usize;
-            for group in &self.groups[first..] {
-                if count + group.len() > 19 {
-                    break;
-                }
-                for &b in &bytes[group.clone()] {
-                    let digit = u32::from(b - b'0');
-                    plain[count % 2] += digit;
-                    doubled[count % 2] += luhn_doubled(digit);
-                    count += 1;
-                }
-                if count < 13 {
-                    continue;
-                }
-                // From the right, the last digit counts as it is, the one
-                // before it doubled, and so on.
-                let kept = (count - 1) % 2;
-                if !(plain[kept] + doubled[1 - kept]).is_multiple_of(10) {
-                    continue;
-                }
-                let span = start..group.end;
-                match spans.last_mut() {
-                    Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
-                    _ => spans.push(span),
-                }
-            }
-        }
     }
 }
 
@@ -1660,8 +1712,6 @@ pub(super) mod tests {
             ("4111  1111  1111  1111", ""),
             ("4111\u{a0}1111\u{a0}1111\u{a0}1111", ""),
             ("4111\u{202f}1111\u{202f}1111\u{202f}1111", ""),
-            ("4111.1111.1111.1111", ""),
-            ("4111/1111/1111/1111", ""),
             ("n=4111+1111+1111+1111&x=1", "&x=1"),
             ("n=4111%201111%201111%201111", "n="),
             (r#"{"note":"paid 4111111111111111"}"#, "paid "),
@@ -1681,6 +1731,48 @@ pub(super) mod tests {
             "order 402-1234567-1234567",
         ] {
             assert_eq!(r.redact_text(kept), kept);
+        }
+    }
+
+    #[test]
+    fn numbers_that_only_add_up_to_a_card_are_kept() {
+        let mut r = Redactor::new();
+        for kept in [
+            // Wikipedia's search icon: `414 1.414-5.102-5.102` read as one
+            // number is 414141451025102, which passes the Luhn check.
+            "M8 1a7 7 0 015.605 11.191l5.102 5.102-1.414 1.414-5.102-5.102A7 7 0 118 1",
+            "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z",
+            "M9.08414 13.8688C10.5546 12.555 13 9.89704 13 6.75C13 5.42392 12.4732 4.15215 11.5355 3.21447",
+            "transform: matrix(1.4142 0.4142 1.5102 5.1021 0 0)",
+            // Groups of digits that no card is printed in, or joined by
+            // separators no card uses, or by different ones.
+            "4111 111 1111 1111 1",
+            "41111 11111 111111",
+            "4111.1111.1111.1111",
+            "4111/1111/1111/1111",
+            "4111 1111-1111 1111",
+            "v4111.1111111111111",
+            "0.4111111111111111",
+            "4111111111111111.5",
+            "at 4111111111111111.25s",
+        ] {
+            assert_eq!(r.redact_text(kept), kept);
+        }
+        for (text, kept_part) in [
+            ("4111 1111 1111 1111.", "."),
+            ("card no.4111111111111111", "card no."),
+            ("4111-1111-1111-1111 exp 12.27", " exp 12.27"),
+            ("4222 2222 2222 2", ""),
+            ("3056 930902 5904", ""),
+            ("6250 9410 0652 8599 016", ""),
+            ("4111 1111 1111 1111 1", ""),
+        ] {
+            let out = r.redact_text(text);
+            assert!(out.contains(MASK) && out.ends_with(kept_part), "{text} -> {out}");
+            assert!(
+                !out.contains("1111") && !out.contains("2222") && !out.contains("9410"),
+                "{text} -> {out}"
+            );
         }
     }
 

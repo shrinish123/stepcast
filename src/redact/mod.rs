@@ -25,6 +25,7 @@
 //! bits lose precision and whitespace is not kept there. JSON with nothing to
 //! mask is returned exactly as recorded.
 
+mod address;
 mod body;
 mod cdp;
 mod cookies;
@@ -199,6 +200,7 @@ enum HeaderRule {
     Cookies,
     Credential,
     Masked,
+    Addresses,
     Url,
     Text,
 }
@@ -608,9 +610,36 @@ impl Redactor {
             HeaderRule::Cookies => Some(self.redact_cookies(name, text)),
             HeaderRule::Credential => Some(self.redact_credential(name, text)),
             HeaderRule::Masked => Some(self.mask_key(name, text)),
+            // The text pass too, as for any header: nothing else is kept that was masked.
+            HeaderRule::Addresses => {
+                let masked = self.public_addresses_masked(text);
+                let current = masked.as_deref().unwrap_or(text);
+                self.redact_text_changed(current, text::TextKind::HeaderValue)
+                    .or(masked)
+            }
             HeaderRule::Url => self.url_changed(text),
             HeaderRule::Text => self.redact_text_changed(text, text::TextKind::HeaderValue),
         }
+    }
+
+    /// The public IP addresses in a header that passes on where a request
+    /// came from (`X-Forwarded-For: [redacted], 10.0.0.2`), masked; the
+    /// rest, private and local addresses among it, kept. `None` when it
+    /// holds none.
+    fn public_addresses_masked(&mut self, text: &str) -> Option<String> {
+        let spans = address::public_address_spans(text);
+        if spans.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for span in spans {
+            out.push_str(&text[last..span.start]);
+            out.push_str(&self.mask(&text[span.clone()]));
+            last = span.end;
+        }
+        out.push_str(&text[last..]);
+        Some(out)
     }
 
     /// `Bearer abc` becomes `Bearer [redacted]`; a bare value becomes `[redacted]`.
@@ -824,6 +853,8 @@ impl Redactor {
                 HeaderRule::Credential
             } else if rules::is_sensitive_header(name) {
                 HeaderRule::Masked
+            } else if rules::is_address_header(name) {
+                HeaderRule::Addresses
             } else if rules::is_url_header(name) {
                 HeaderRule::Url
             } else {
@@ -2622,6 +2653,66 @@ mod tests {
         assert_eq!(h["X-Api-Key"], MASK);
         assert_eq!(h["Accept"], "application/json");
         assert_eq!(h["X-Empty-Token"], "");
+    }
+
+    #[test]
+    fn public_addresses_of_the_machine_are_masked() {
+        let mut r = Redactor::new();
+        let mut h = json!({
+            "X-Forwarded-For": "49.36.17.201, 10.0.0.2",
+            "x-real-ip": "49.36.17.201",
+            "X-Client-IP": "2401:4900:1c2a:8f3e::12",
+            "True-Client-IP": "49.36.17.201",
+            "CF-Connecting-IP": "49.36.17.201",
+            "Forwarded": "for=49.36.17.201;proto=https;by=10.1.2.3",
+            "x-proxy-origin": "49.36.17.201; 49.36.17.201; 431.lb.ewr1.prod.cdn.test",
+            "X-Originating-IP": "[49.36.17.201]",
+            "X-Cluster-Client-IP": "49.36.17.201:52144",
+            "Via": "1.1 49.36.17.201 (squid), 1.1 varnish",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "app.test",
+            "X-Real-IP-Local": "10.0.0.2, 127.0.0.1, 192.168.1.5, ::1, fd12::7, 203.0.113.9",
+            "X-Request-Id": "49.36.17.201",
+        });
+        r.redact_headers(&mut h);
+        assert_eq!(h["X-Forwarded-For"], "[redacted], 10.0.0.2");
+        assert_eq!(h["Forwarded"], "for=[redacted];proto=https;by=10.1.2.3");
+        assert_eq!(h["Via"], "1.1 [redacted] (squid), 1.1 varnish");
+        assert_eq!(
+            h["x-proxy-origin"],
+            "[redacted]; [redacted]; 431.lb.ewr1.prod.cdn.test"
+        );
+        assert_eq!(h["X-Cluster-Client-IP"], "[redacted]:52144");
+        assert_eq!(h["X-Forwarded-Proto"], "https");
+        assert_eq!(h["X-Forwarded-Host"], "app.test");
+        assert_eq!(
+            h["X-Real-IP-Local"],
+            "10.0.0.2, 127.0.0.1, 192.168.1.5, ::1, fd12::7, 203.0.113.9"
+        );
+        for name in ["x-real-ip", "X-Client-IP", "True-Client-IP", "CF-Connecting-IP"] {
+            assert_eq!(h[name], MASK, "{name}");
+        }
+        assert_eq!(h["X-Originating-IP"], "[[redacted]]");
+
+        let url = r.redact_url(
+            "https://rr3.video.test/play?expire=1767000000&ip=49.36.17.201&id=o-AB&clientip=2401%3A4900%3A1c2a%3A8f3e%3A%3A12&user_ip=10.0.0.1&userIp=49.36.17.201",
+        );
+        assert_eq!(
+            url,
+            "https://rr3.video.test/play?expire=1767000000&ip=[redacted]&id=o-AB&clientip=[redacted]&user_ip=10.0.0.1&userIp=[redacted]"
+        );
+
+        let mut v = json!({"client_ip": "49.36.17.201", "ip": "127.0.0.1", "geo": {"ipAddress": "2401:4900:1c2a:8f3e::12"}, "tip": "49.36.17.201"});
+        r.redact_json(&mut v);
+        assert_eq!(
+            v,
+            json!({"client_ip": MASK, "ip": "127.0.0.1", "geo": {"ipAddress": MASK}, "tip": "49.36.17.201"})
+        );
+        assert_eq!(
+            r.redact_text("client_ip=49.36.17.201 ok"),
+            "client_ip=[redacted] ok"
+        );
+        assert_eq!(r.redact_text("ip: 10.0.0.1"), "ip: 10.0.0.1");
     }
 
     #[test]
