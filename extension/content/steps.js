@@ -198,18 +198,40 @@
     unread.clear();
   }
 
+  // A page of more elements than this is searched for shadow roots only
+  // every SHADOW_SEARCH_MS: it costs tens of milliseconds there. What is
+  // typed in one is heard anyway, by its input event.
+  const LARGE_PAGE = 10000;
+  const SHADOW_SEARCH_MS = 10000;
+  let shadows = [];
+  let shadowsFound = -Infinity;
+
+  /** The open shadow roots of the document, those in them too. */
+  function shadowRoots() {
+    const large = (document.getElementsByTagName?.('*').length ?? 0) > LARGE_PAGE;
+    if (large && Date.now() - shadowsFound < SHADOW_SEARCH_MS) return shadows;
+    const roots = [document];
+    for (const root of roots) {
+      for (const el of root.querySelectorAll?.('*') ?? []) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    shadows = roots.slice(1);
+    shadowsFound = Date.now();
+    return shadows;
+  }
+
   /** Keeps what every field and editor holds now, in open shadow roots too. */
   function noteValues() {
     noteEditors();
-    const roots = [document];
     let code = '';
-    for (const root of roots) {
-      for (const el of root.querySelectorAll?.('*') ?? []) {
-        if (el.shadowRoot) roots.push(el.shadowRoot);
-        const tag = el.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.hasAttribute('contenteditable')) continue;
-        noteValue(el);
-        if (tag === 'INPUT' && attr(el, 'maxlength') === '1' && !NOT_TYPED.has(inputType(el))) code += el.value;
+    for (const root of [document, ...shadowRoots()]) {
+      for (const el of root.querySelectorAll?.('input,textarea,[contenteditable]') ?? []) {
+        // Not through noteValue for a field: asking an input whether it is
+        // editable costs a style recalculation.
+        if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') noteValue(el);
+        else if (el.tagName === 'TEXTAREA' || !NOT_TYPED.has(inputType(el))) {
+          keepValue(el, el.value);
+          if (attr(el, 'maxlength') === '1') code += el.value;
+        }
       }
     }
     keepValue(codeBoxes, code);
