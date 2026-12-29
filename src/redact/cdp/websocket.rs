@@ -231,12 +231,13 @@ fn message_body(r: &mut Redactor, body: &str, cut: Cut) -> String {
         && let Ok(mut value) = serde_json::from_str::<Value>(trimmed)
     {
         let before = r.count;
-        if may_hold_html_fields(body) {
-            mask_html_in_strings(r, &mut value);
-        }
         r.redact_value(&mut value);
         if let Some((open, name)) = &cut {
             r.adding(|r| mask_values_of_cut_pairs(r, &mut value, *open, name));
+        }
+        // After the request body's rules, so it only adds to what they mask.
+        if may_hold_html_fields(body) {
+            mask_html_in_strings(r, &mut value);
         }
         if r.aws_event {
             r.mask_aws_secrets(&mut value);
@@ -248,9 +249,9 @@ fn message_body(r: &mut Redactor, body: &str, cut: Cut) -> String {
             value.to_string()
         };
     }
-    let mut text = body.to_string();
+    let mut text = r.body_redacted(body, None);
     mask_html_fields(r, "", &mut text);
-    r.body_redacted(&text, None)
+    text
 }
 
 /// The value a payload was cut in goes, as a response body's does: dropped
@@ -413,12 +414,12 @@ fn body_ranges(r: &mut Redactor, body: &str, content_type: Option<&str>, cut: Cu
         && let Ok(mut redacted) = serde_json::from_str::<Value>(trimmed)
     {
         let before = r.count;
-        if may_hold_html_fields(trimmed) {
-            mask_html_in_strings(r, &mut redacted);
-        }
         r.redact_value(&mut redacted);
         if let Some((open, name)) = &cut {
             r.adding(|r| mask_values_of_cut_pairs(r, &mut redacted, *open, name));
+        }
+        if may_hold_html_fields(trimmed) {
+            mask_html_in_strings(r, &mut redacted);
         }
         // Nothing masked, nothing to find (the common case): parsed once.
         if r.count == before {

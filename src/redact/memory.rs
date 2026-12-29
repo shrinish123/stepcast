@@ -507,8 +507,11 @@ impl SecretMemory {
         self.generation
     }
 
+    /// Whether `value` is remembered, but from WebSocket messages only:
+    /// the rules decide as they would without the messages.
     pub fn contains(&self, value: &str) -> bool {
-        self.known.contains(value.trim())
+        let value = value.trim();
+        self.known.contains(value) && !self.frames_only.contains(value)
     }
 
     /// Remembers `value` as [`SecretMemory::remember`] does, for a pass
@@ -677,10 +680,10 @@ impl SecretMemory {
             }
             let Some(start) = run_start.take() else { continue };
             let run = text[start..i].trim_end_matches(['.', ':', '!', '?']);
-            if self.contains(run) {
+            if self.known.contains(run) {
                 found.push(start..start + run.len());
             } else if let Some((key, value)) = run.split_once('=')
-                && self.contains(value)
+                && self.known.contains(value)
             {
                 let value_start = start + key.len() + 1;
                 found.push(value_start..value_start + value.len());
