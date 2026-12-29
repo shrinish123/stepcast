@@ -447,7 +447,7 @@ fn a_tab_that_could_not_join_is_said_not_recorded_and_a_tab_is_named_by_its_late
                 session: ID.into(),
                 t: T0 + 10.0,
                 url: "https://auth.test/silent?access_token=SECRET_SKIPPED".into(),
-                reason: "it closed, or could not be recorded, before it could join".into(),
+                reason: "closed, or could not be recorded, before joining".into(),
             },
             // Joined on its way to its first page: no title yet.
             open(2, 20.0, "https://auth.test/", "", Some(1)),
@@ -475,10 +475,10 @@ fn a_tab_that_could_not_join_is_said_not_recorded_and_a_tab_is_named_by_its_late
     assert_eq!(rec.tab(3).unwrap().label(), "Tab 3: Help centre");
     let html = fs::read_to_string(stepcast::report::build(&dir).unwrap()).unwrap();
     assert!(
-        html.contains("A tab it opened (https://auth.test/silent"),
+        html.contains("A tab opened during the recording (https://auth.test/silent"),
         "notice"
     );
-    assert!(html.contains("was not recorded: it closed"));
+    assert!(html.contains("was not recorded (closed, or could not be recorded, before joining)"));
 }
 
 #[test]

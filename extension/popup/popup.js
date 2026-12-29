@@ -208,10 +208,13 @@ function tabName(tab) {
   return `“${title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1)}…` : title}”`;
 }
 
-/** Tabs the recording's tabs opened that it could not take, said after the rest. */
+/**
+ * Tabs opened during the recordings that they could not take, in all, said
+ * after the rest: each recording's count once, from its first tab's row.
+ */
 function skippedText(tabs) {
-  const skipped = Math.max(0, ...tabs.map((tab) => tab.skipped ?? 0));
-  return skipped > 0 ? `; ${skipped} ${skipped === 1 ? 'tab it opened was' : 'tabs it opened were'} not recorded` : '';
+  const skipped = tabs.filter((tab) => (tab.number ?? 1) === 1).reduce((sum, tab) => sum + (tab.skipped ?? 0), 0);
+  return skipped > 0 ? `; ${skipped} ${skipped === 1 ? 'tab opened during it was' : 'tabs opened during it were'} not recorded` : '';
 }
 
 function recordingText(tabs = []) {

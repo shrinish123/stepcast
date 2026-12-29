@@ -6,6 +6,7 @@
   <h1>Shop</h1>
   <button id="sign-in" onclick="window.open('/popup.html', 'signin', 'popup,width=520,height=600')">Sign in</button>
   <a id="help" href="/help.html" target="_blank">Help</a>
+  <button id="oauth" onclick="window.open('/go?to=/callback.html', 'callback', 'popup,width=520,height=600')">Connect</button>
   <button id="buy" onclick="fetch('/api/items?i=from-first-tab').then((r) => r.json())">Buy</button>
   <label>Card <input id="card" autocomplete="cc-number"></label>
 </body>

@@ -4806,3 +4806,30 @@ test('a followed tab Chrome refuses the debugger (an agent\'s overlay frame) is 
   // Each request once: the early log let the tab's own take over.
   assert.equal(host.sent.filter((m) => m.method === 'Network.requestWillBeSent' && m.params?.request?.url === 'https://auth.test/token').length, 1);
 });
+
+test('a request a followed tab makes while it joins, after its debugger is on but before it is announced, is taken once', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(7), null, { follow: true });
+  const id = host.sent[0].session;
+  fake.hidden.add(8);
+  // Network is on, Runtime is not yet: the tab is not announced.
+  fake.commandGates['Runtime.enable'] = deferred();
+  openFrom(7, 8);
+  await until(() => fake.calls.some(([call]) => call === 'Network.enable') && fake.calls.filter(([call]) => call === 'Runtime.enable').length >= 2);
+  const post = { tabId: 8, requestId: '401', url: 'https://app.test/callback?state=1', method: 'POST', type: 'xmlhttprequest', frameId: 0, timeStamp: Date.now() };
+  webRequest('onBeforeRequest', post);
+  webRequest('onSendHeaders', { ...post, requestHeaders: [] });
+  // The debugger saw it too, but its events are not sent before the tab is announced.
+  for (const listener of fake.events) listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'd1', request: { url: post.url, method: 'POST' }, type: 'Fetch' });
+  fake.commandGates['Runtime.enable'].resolve();
+  await until(() => recorder.tabOf(8) !== null);
+  webRequest('onCompleted', { ...post, statusCode: 200 });
+  const starts = host.sent.filter((m) => m.method === 'Network.requestWillBeSent' && m.params?.request?.url === post.url);
+  assert.equal(starts.length, 1, JSON.stringify(starts));
+  assert.equal(starts[0].session, `${id}:2`);
+  assert.ok(host.sent.some((m) => m.session === `${id}:2` && m.method === 'Network.loadingFinished'));
+  // Once announced, the debugger takes its new ones: the early log does not.
+  webRequest('onBeforeRequest', { ...post, requestId: '402', url: 'https://app.test/later' });
+  assert.equal(host.sent.some((m) => m.params?.request?.url === 'https://app.test/later'), false);
+});

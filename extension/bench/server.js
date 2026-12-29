@@ -73,6 +73,12 @@ function listen(name, peer) {
       res.end(JSON.stringify({ access_token: `SECRET_${who}_RESPBODY_7f3a9c21`, expires_in: 3600 }));
       return;
     }
+    // A redirect to a page of this server, as a sign-in hands back to its callback.
+    if (url.pathname === '/go') {
+      const to = url.searchParams.get('to') ?? '/';
+      res.writeHead(302, { location: to.startsWith('/') && !to.startsWith('//') ? to : '/' }).end();
+      return;
+    }
     if (url.pathname === '/api/items') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(items(Number(url.searchParams.get('n')) || 20, url.searchParams.get('i') ?? '0'));

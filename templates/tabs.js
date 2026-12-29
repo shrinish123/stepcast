@@ -266,7 +266,11 @@
     else if (h1 && !given) h1.textContent = first.title;
     if (address) {
       address.textContent = own.url;
-      if (address.tagName === 'A' && own.href) address.setAttribute('href', own.href);
+      // A tab with no address to open (about:blank, a data: page) leaves no stale link.
+      if (address.tagName === 'A') {
+        if (own.href) address.setAttribute('href', own.href);
+        else address.removeAttribute('href');
+      }
     }
   };
 

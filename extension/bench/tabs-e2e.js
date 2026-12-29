@@ -158,6 +158,12 @@ async function main() {
     await sleep(2000);
     await cdp.send('Target.activateTarget', { targetId: firstId });
     await sleep(1000);
+    // A callback popup, reached by a redirect, that posts as it loads.
+    await click(first, '#oauth');
+    await attachTo(cdp, '/callback.html');
+    await sleep(2000);
+    await cdp.send('Target.activateTarget', { targetId: firstId });
+    await sleep(1000);
     await click(first, '#buy');
     await sleep(2000);
 
@@ -169,7 +175,7 @@ async function main() {
     const records = recordsOf(dir);
     const opens = records.filter((r) => r.type === 'tab-open');
     check(
-      opens.length === 2 &&
+      opens.length === 3 &&
         opens[0].tab === 2 &&
         opens[0].url.includes('/popup.html') &&
         opens[0].opener === 1 &&
@@ -182,6 +188,11 @@ async function main() {
     const popupDocument = request('/popup.html');
     check(popupDocument?.tab === 2 && popupDocument.params.type === 'Document', "the popup's own document request, made as it opened, is of tab 2");
     check(request('from-help-tab')?.tab === 3, "the new tab's request is of tab 3");
+    const posts = records.filter((r) => r.type === 'cdp' && r.method === 'Network.requestWillBeSent' && r.params.request?.url?.includes('callback-post'));
+    check(
+      posts.length === 1 && posts[0].tab === 4 && posts[0].params.request.method === 'POST',
+      `the callback's POST, made as it loaded after a redirect, is recorded once, on tab 4 (${posts.map((p) => p.tab)})`,
+    );
     check(request('from-first-tab')?.tab === 1, "the first tab's request is of tab 1");
     const step = (name) => records.find((r) => r.type === 'step' && r.kind === 'click' && r.element?.name === name);
     check(step('Continue')?.tab === 2, 'the click in the popup is a step of tab 2');
@@ -192,7 +203,7 @@ async function main() {
     check(!readFileSync(join(dir, 'events.jsonl'), 'utf8').includes(PASSWORD), 'the password is nowhere in the events');
     const error = records.find((r) => r.type === 'cdp' && r.method === 'Runtime.consoleAPICalled' && JSON.stringify(r.params.args).includes('popup signed in'));
     check(error?.tab === 2, "the popup's console error is of tab 2");
-    for (const n of [1, 2, 3]) {
+    for (const n of [1, 2, 3, 4]) {
       const shots = records.filter((r) => r.type === 'shot' && r.tab === n);
       check(shots.length > 0 && shots.every((s) => existsSync(join(dir, s.file))), `tab ${n} has screenshots of its own (${shots.length})`);
     }

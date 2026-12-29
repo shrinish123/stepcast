@@ -853,12 +853,15 @@ fn notices(rec: &Recording) -> Vec<String> {
     }
     for skipped in &rec.tabs_skipped {
         let what = if skipped.count == 1 {
-            format!("A tab it opened ({}) was", truncate(&skipped.url, MAX_HEADER_URL))
+            format!(
+                "A tab opened during the recording ({}) was",
+                truncate(&skipped.url, MAX_HEADER_URL)
+            )
         } else {
-            format!("{} tabs it opened were", count(skipped.count))
+            format!("{} tabs opened during the recording were", count(skipped.count))
         };
         notices.push(format!(
-            "{what} not recorded: {}.",
+            "{what} not recorded ({}).",
             skipped.reason.trim_end_matches('.')
         ));
     }

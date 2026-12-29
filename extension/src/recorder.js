@@ -706,7 +706,7 @@ export const MAX_TABS = 16;
 /** Why a tab its tabs opened did not join a recording that has MAX_TABS. */
 export const TABS_FULL = `the recording follows ${MAX_TABS} tabs at most`;
 /** Why one did not join as it closed, or could not be recorded, first. */
-export const TAB_GONE = 'it closed, or could not be recorded, before it could join';
+export const TAB_GONE = 'closed, or could not be recorded, before joining';
 
 /**
  * The tabs of one recording: the first tab's Session (`lead`), whose ID the
@@ -1164,6 +1164,9 @@ export class Recorder {
     if (!this.recordingGoesOn(recording)) return null;
     if (recording.full) {
       this.tabSkipped(recording, details.url, TABS_FULL);
+      // What was taken of it since Chrome named it goes, unsent.
+      const early = this.early.get(tabId);
+      if (early) this.dropEarly(tabId, early);
       return null;
     }
     const early = this.early.get(tabId) ?? this.takeEarly(tabId, details.url);
@@ -1302,7 +1305,8 @@ export class Recorder {
       const { windowId } = await chrome.tabs.get(tabId);
       const windows = await Promise.all(leads.map((each) => chrome.tabs.get(each.target.tabId).then((tab) => tab.windowId, () => null)));
       const here = leads.filter((_, i) => windows[i] === windowId);
-      if (here.length !== 1) throw new Error('more than one recording is going on, so it is not clear which this tab would join');
+      if (here.length === 0) throw new Error('more than one recording is going on, none in this window, so it is not clear which this tab would join');
+      if (here.length > 1) throw new Error('more than one recording is going on in this window, so it is not clear which this tab would join');
       [lead] = here;
     }
     if (lead.recording.full) throw new Error(TABS_FULL);
@@ -1510,6 +1514,11 @@ export class Recorder {
       this.host.send(messages.tabOpen(recording.id, t, session.tabNumber, shown, session.opener));
       // The requests it made before its debugger was on (see takeEarly).
       this.flushEarly(session);
+      // Only now does the debugger take its new requests: until it was
+      // announced, the debugger's events were not sent (see post), so the
+      // early log takes what it asks for while it joins (an OAuth callback's
+      // POST). Without the debugger, the tab's own log takes over as it starts.
+      if (!session.debuggerFree) this.earlyDone(session.target.tabId, session.early);
     } else {
       this.notice = null;
       this.host.send(messages.sessionStart(session.id, t, tab, request, limits, session.redact));
@@ -1611,8 +1620,6 @@ export class Recorder {
     try {
       for (const [domain, params] of DOMAINS) {
         await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
-        // The debugger takes the tab's new requests from here: the early ones end on their own.
-        if (domain === 'Network') this.earlyDone(session.target.tabId, session.early);
         if (!this.isCurrent(session) || session.debuggerFree) break;
       }
     } catch (error) {
@@ -3438,7 +3445,8 @@ export class Recorder {
   /** The number of `tabId` in its recording, and whether that recording follows new tabs. */
   tabOf(tabId) {
     const session = this.sessions.get(tabId);
-    return session?.recording
+    // A tab still joining is not one of its recording's tabs yet.
+    return session?.recording && session.tabNumber !== null
       ? { number: session.tabNumber, follow: session.recording.follow, skipped: session.recording.skipped }
       : null;
   }
