@@ -130,13 +130,14 @@ pub(super) enum TextKind {
 /// and thin spaces), one `-`, or, as forms and URLs encode a space, one `+`
 /// or `%20`. The digits must pass the Luhn check and start as a card
 /// network's number does (Visa 4, Mastercard 51-55 and 22-27, American
-/// Express and Diners 3, Discover, RuPay and UnionPay 6). A group that is
-/// part of a decimal number (`13.41`, `.4111…`) is never part of a card, so
-/// numbers in SVG paths, CSS and page data (`414 1.414-5.102-5.102`), which
-/// one in ten would pass the Luhn check, are left alone. Every group of a
-/// run of groups is tried as a card's first, so digits before or after the
-/// card (an expiry, a CVV, a quantity) do not hide it, and cards that
-/// overlap are masked as one. Digits are told by their bytes, so a card
+/// Express and Diners 3, Discover, RuPay and UnionPay 6). The fraction of
+/// a decimal number (`.41`, `0.4111…`) is never part of a card, nor is a
+/// whole part (`13.`) but at a card's end (`4111…1111.00`, a card and an
+/// amount run together), so numbers in SVG paths, CSS and page data
+/// (`414 1.414-5.102-5.102`), which one in ten would pass the Luhn check,
+/// are left alone. Every group of a run of groups is tried as a card's
+/// first, so digits before or after the card (an expiry, a CVV, a
+/// quantity) do not hide it, and cards that overlap are masked as one. Digits are told by their bytes, so a card
 /// glued to a letter of any script (`卡号4111…`, `card_4111…`) is found;
 /// the network's start rules out millisecond timestamps (1…).
 fn card_spans(text: &str) -> Vec<Range<usize>> {
@@ -169,7 +170,8 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
                 .map(|len| i..i + len);
             groups.push(DigitGroup {
                 digits: start..i,
-                decimal: fraction || whole_part,
+                fraction,
+                whole_part,
                 separator: separator.clone(),
             });
             match separator {
@@ -218,11 +220,13 @@ fn separator_len(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// One group of digits in a run: its bytes in the text, whether it is part
-/// of a decimal number, and the separator after it, if another group follows.
+/// One group of digits in a run: its bytes in the text, whether it is the
+/// fraction (`.41`) or the whole part (`13.`) of a decimal number, and the
+/// separator after it, if another group follows.
 struct DigitGroup {
     digits: Range<usize>,
-    decimal: bool,
+    fraction: bool,
+    whole_part: bool,
     separator: Option<Range<usize>>,
 }
 
@@ -254,7 +258,9 @@ fn card_windows(bytes: &[u8], groups: &[DigitGroup], spans: &mut Vec<Range<usize
         _ => spans.push(span),
     };
     for (first, group) in groups.iter().enumerate() {
-        if group.decimal || !starts_as_card(&bytes[group.digits.start..]) {
+        // A fraction is never a card's start; a whole part only of a card
+        // that ends there (`4111…1111.00`: a card and an amount run together).
+        if group.fraction || !starts_as_card(&bytes[group.digits.start..]) {
             continue;
         }
         let len = group.digits.len();
@@ -280,11 +286,12 @@ fn card_windows(bytes: &[u8], groups: &[DigitGroup], spans: &mut Vec<Range<usize
                 .zip(grouping.iter())
                 .enumerate()
                 .all(|(at, (group, &len))| {
+                    let last = at + 1 == grouping.len();
                     group.digits.len() == len
-                    && !group.decimal
-                    // Every separator but the last group's is the first's.
-                    && (at + 1 == grouping.len()
-                        || group.separator.as_ref().is_some_and(|s| &bytes[s.clone()] == separator))
+                        && !group.fraction
+                        && (last || !group.whole_part)
+                        // Every separator but the last group's is the first's.
+                        && (last || group.separator.as_ref().is_some_and(|s| &bytes[s.clone()] == separator))
                 });
             if fits && passes_luhn(bytes, window) {
                 add(group.digits.start..window[window.len() - 1].digits.end);
@@ -1753,8 +1760,8 @@ pub(super) mod tests {
             "4111 1111-1111 1111",
             "v4111.1111111111111",
             "0.4111111111111111",
-            "4111111111111111.5",
-            "at 4111111111111111.25s",
+            "at 1.4111111111111111s",
+            "4111 1111.1111 1111",
         ] {
             assert_eq!(r.redact_text(kept), kept);
         }
@@ -1766,6 +1773,8 @@ pub(super) mod tests {
             ("3056 930902 5904", ""),
             ("6250 9410 0652 8599 016", ""),
             ("4111 1111 1111 1111 1", ""),
+            ("4111111111111111.00", ".00"),
+            ("4111 1111 1111 1111.5", ".5"),
         ] {
             let out = r.redact_text(text);
             assert!(out.contains(MASK) && out.contains(kept_part), "{text} -> {out}");
