@@ -683,7 +683,9 @@ Limits:
   CSS or that stylesheet's rules use (in `font-family`, `font` or a custom
   property). A font inside such a stylesheet (a `data:` URL) is kept only if
   it is one. The page's own stylesheets come with the replay as the page's
-  CSS.
+  CSS. Plain words in CSS outside quotes (a custom property's value, an
+  attribute selector's) are kept unless they have the shape of a token, in
+  another origin's stylesheet as in the page's own.
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do), and constructed stylesheets
