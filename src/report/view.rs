@@ -427,6 +427,16 @@ impl<'a> ReportPage<'a> {
                 relative(end, start)
             ));
         }
+        if let Some((at, waited)) = rec.video_late_start() {
+            self.notices.push(if waited {
+                format!(
+                    "The video starts at {}: until then Chrome did not let stepcast debug the tab, which films it.",
+                    relative(at, start)
+                )
+            } else {
+                format!("The video starts at {}.", relative(at, start))
+            });
+        }
         self.drop_shots();
         self.video = Some(VideoView {
             src,
@@ -776,11 +786,7 @@ fn notices(rec: &Recording) -> Vec<String> {
             "meta.json in the session folder {problem}, so the number of redacted values and of events not saved is unknown."
         ));
     }
-    notices.extend(
-        rec.debugger_free
-            .iter()
-            .map(|stretch| debugger_free_notice(rec, stretch)),
-    );
+    notices.extend(debugger_free_notices(rec));
     notices.extend(not_recorded_notice(rec));
     if rec.totals.console_from_extensions > 0 {
         notices.push(format!(
@@ -913,14 +919,62 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
         ),
     };
     format!(
-        "{when} without Chrome's debugger: {}. Meanwhile network requests show no response bodies, cookies, sizes \
-         or timing breakdown; \
-         console messages come from a script in the page (the browser's own messages are missing), \
-         service and shared workers' requests and every worker's console messages were not recorded, \
-         screenshots were taken only while the tab was the one showing in its window, \
-         and the replay saved none of the page's images and web fonts.",
+        "{when} without Chrome's debugger: {}. {WITHOUT_THE_DEBUGGER}",
         stretch.reason
     )
+}
+
+/// What a stretch without the debugger misses, said after it.
+const WITHOUT_THE_DEBUGGER: &str = "Meanwhile network requests show no response bodies, cookies, sizes \
+     or timing breakdown; \
+     console messages come from a script in the page (the browser's own messages are missing), \
+     service and shared workers' requests and every worker's console messages were not recorded, \
+     screenshots were taken only while the tab was the one showing in its window, \
+     and the replay saved none of the page's images and web fonts.";
+
+/// From this many stretches without the debugger on (another extension's
+/// frame that comes and goes, as an agent's overlay does between its
+/// actions), they are said in one notice rather than one each.
+const STRETCHES_IN_ONE_NOTICE: usize = 3;
+/// The stretches such a notice lists by their times; the others are counted.
+const STRETCHES_LISTED: usize = 5;
+
+/// The notices of the stretches recorded without the debugger: one each, or
+/// one for them all when there are many.
+fn debugger_free_notices(rec: &Recording) -> Vec<String> {
+    let stretches = &rec.debugger_free;
+    if stretches.len() < STRETCHES_IN_ONE_NOTICE {
+        return stretches
+            .iter()
+            .map(|stretch| debugger_free_notice(rec, stretch))
+            .collect();
+    }
+    let start = rec.started_at;
+    let span = |stretch: &model::DebuggerFree| {
+        let to = stretch.to.unwrap_or(rec.ended_at);
+        format!("{}–{}", relative(stretch.from, start), relative(to, start))
+    };
+    let total: Millis = stretches
+        .iter()
+        .map(|stretch| (stretch.to.unwrap_or(rec.ended_at) - stretch.from).max(0.0))
+        .sum();
+    let mut listed: Vec<String> = stretches.iter().take(STRETCHES_LISTED).map(span).collect();
+    if stretches.len() > STRETCHES_LISTED {
+        listed.push(format!("{} more", stretches.len() - STRETCHES_LISTED));
+    }
+    let mut reasons: Vec<&str> = Vec::new();
+    for stretch in stretches {
+        if !reasons.contains(&stretch.reason.as_str()) {
+            reasons.push(&stretch.reason);
+        }
+    }
+    vec![format!(
+        "This session was recorded without Chrome's debugger in {} stretches, {} in all ({}): {}. {WITHOUT_THE_DEBUGGER}",
+        stretches.len(),
+        seconds(total),
+        listed.join(", "),
+        reasons.join("; ")
+    )]
 }
 
 /// The viewport the session started with (else the last one read), as a
@@ -2013,6 +2067,43 @@ mod tests {
         );
         // Not the tab closing: the session still ends as it did.
         assert_eq!(ReportPage::new(&rec, &|_| None).ended, None);
+    }
+
+    #[test]
+    fn many_stretches_without_the_debugger_are_said_in_one_notice() {
+        let start = session_start();
+        let at = |ms: f64| 1_766_570_400_000.0 + ms;
+        let mode = |ms: f64, mode: CaptureMode, reason: &str| Record::CaptureMode {
+            t: at(ms),
+            mode,
+            reason: reason.into(),
+        };
+        let mut records = vec![
+            start,
+            mode(0.0, CaptureMode::NoDebugger, "Chrome refused the debugger"),
+        ];
+        records.push(mode(2_500.0, CaptureMode::Debugger, "back"));
+        // An agent's overlay comes and goes seven times, a second each.
+        for i in 0..7 {
+            let from = 3_000.0 + 2_000.0 * f64::from(i);
+            records.push(mode(from, CaptureMode::NoDebugger, "Chrome cut off the debugger"));
+            records.push(mode(from + 1_000.0, CaptureMode::Debugger, "back"));
+        }
+        records.push(end("stopped"));
+        let rec = Recording::from_records(&records, None);
+        let notices: Vec<_> = ReportPage::new(&rec, &|_| None)
+            .notices
+            .into_iter()
+            .filter(|n| n.contains("without Chrome's debugger"))
+            .collect();
+        assert_eq!(
+            notices,
+            [format!(
+                "This session was recorded without Chrome's debugger in 8 stretches, 9.5s in all \
+                 (0.0s–2.5s, 3.0s–4.0s, 5.0s–6.0s, 7.0s–8.0s, 9.0s–10.0s, 3 more): \
+                 Chrome refused the debugger; Chrome cut off the debugger. {WITHOUT_THE_DEBUGGER}"
+            )]
+        );
     }
 
     #[test]
@@ -3463,6 +3554,72 @@ mod tests {
         // Beside the report, the video is not part of it.
         assert!(notices(40_000_000, VideoMode::Auto).is_empty());
         assert!(notices(40_000_000, VideoMode::Omit).is_empty());
+    }
+
+    #[test]
+    fn a_video_that_waited_for_the_debugger_says_when_it_starts_and_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(VIDEO_FILE), [0x1a]).unwrap();
+        let records = |video_at: Millis, back_at: Millis| {
+            [
+                Record::SessionStart {
+                    t: 1000.0,
+                    url: "https://app.test/".into(),
+                    title: "App".into(),
+                    redacted: true,
+                },
+                Record::CaptureMode {
+                    t: 1000.0,
+                    mode: CaptureMode::NoDebugger,
+                    reason: "Chrome refused the debugger".into(),
+                },
+                Record::CaptureMode {
+                    t: back_at,
+                    mode: CaptureMode::Debugger,
+                    reason: "Chrome let stepcast debug the tab again".into(),
+                },
+                Record::Video {
+                    t: video_at,
+                    file: VIDEO_FILE.into(),
+                    source: crate::protocol::VideoSource::Screencast,
+                    mime: "video/webm".into(),
+                },
+                cdp(30_000.0, "Page.loadEventFired", json!({})),
+            ]
+        };
+        let said = |video_at, back_at| {
+            let rec = Recording::from_records(&records(video_at, back_at), None);
+            let found = crate::report::embed::video(tmp.path(), VIDEO_FILE);
+            let page = ReportPage::new(&rec, &|_| None).with_video(&rec, found, VideoMode::Auto);
+            let notice = page
+                .notices
+                .into_iter()
+                .find(|n| n.starts_with("The video starts"));
+            let row = super::super::info::groups(&rec)
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .find(|row| row.label == "Video")
+                .unwrap();
+            (notice, row.detail)
+        };
+        let (notice, detail) = said(23_900.0, 23_700.0);
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "The video starts at 22.9s: until then Chrome did not let stepcast debug the tab, which films it."
+            )
+        );
+        assert_eq!(
+            detail.as_deref(),
+            Some("Started at 22.9s, once Chrome let stepcast debug the tab")
+        );
+        // A video that started late for another reason is said to, without one.
+        let (notice, _) = said(23_900.0, 2_000.0);
+        assert_eq!(notice.as_deref(), Some("The video starts at 22.9s."));
+        // One that started with the recording says nothing.
+        let (notice, detail) = said(1_500.0, 1_200.0);
+        assert_eq!(notice, None);
+        assert_eq!(detail, None);
     }
 
     #[test]

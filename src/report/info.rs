@@ -333,7 +333,20 @@ fn video_row(rec: &Recording) -> InfoRow {
                 .as_deref()
                 .filter(|reason| !reason.is_empty() && end < rec.ended_at - 2000.0)
                 .map(|reason| format!("Stopped at {}: {reason}", relative(end, rec.started_at)));
-            row.detail(stopped)
+            let late = rec.video_late_start().map(|(at, waited)| {
+                let at = relative(at, rec.started_at);
+                if waited {
+                    format!("Started at {at}, once Chrome let stepcast debug the tab")
+                } else {
+                    format!("Started at {at}")
+                }
+            });
+            let detail = [late, stopped]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(". ");
+            row.detail(Some(detail))
         }
         (None, Some(reason)) => {
             InfoRow::new("Video", "Asked for, but it did not record").detail(Some(reason.clone()))

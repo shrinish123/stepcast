@@ -1592,7 +1592,8 @@ test('a detach with the tab still open goes on without the debugger, tries again
 
 test('attaching again is tried after every new page while Chrome refuses, and stops after three it let through', async () => {
   const host = fakeHost();
-  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  // Every attach let through brings the banner back here (see the test of BANNER_STAYS_MS).
+  const recorder = new Recorder(host, { reattachDelayMs: 0, reattachEveryMs: 60_000, bannerStaysMs: 0 });
   fake.attachError = new Error(REFUSED);
   await recorder.start(tab());
   const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
@@ -1623,6 +1624,100 @@ test('attaching again is tried after every new page while Chrome refuses, and st
   assert.equal(recorder.sessions.get(7).reattaches, 3);
   assert.equal(recorder.recording, true);
   await recorder.stopAll();
+});
+
+test('without the debugger, Chrome is asked again and again, sooner at first, until the frame has gone', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 5, reattachEveryMs: 40 });
+  const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  // No new page and no screenshot: the attempts go on by themselves.
+  await until(() => attaches() >= 6);
+  assert.equal(recorder.isDebuggerFree(7), true);
+  // The wait grew to REATTACH_EVERY_MS (here 40 ms), no further.
+  assert.equal(recorder.sessions.get(7).reattachWait, 40);
+  // The frame goes: back at the next attempt, within the longest wait.
+  const gone = Date.now();
+  fake.attachError = null;
+  await until(() => modes(host).length === 2);
+  assert.ok(Date.now() - gone < 1000, `back after ${Date.now() - gone} ms`);
+  assert.equal(recorder.isDebuggerFree(7), false);
+  await recorder.stopAll();
+  // Not after the end.
+  const after = attaches();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(attaches(), after);
+});
+
+test('a start Chrome refused asks again by itself, without a new page', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 5, reattachEveryMs: 20 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  assert.equal(recorder.isDebuggerFree(7), true);
+  await until(() => fake.calls.filter(([call]) => call === 'attach').length >= 3);
+  fake.attachError = null;
+  await until(() => recorder.isDebuggerFree(7) === false);
+  assert.deepEqual(modes(host), ['no-debugger', 'debugger']);
+  await recorder.stopAll();
+});
+
+test('attaches while the banner is still up do not count, so an overlay that comes and goes gets the debugger back every time', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0, reattachEveryMs: 20, bannerStaysMs: 60_000 });
+  await recorder.start(tab());
+  for (let i = 1; i <= 6; i += 1) {
+    cutOff();
+    await until(() => modes(host).length === 2 * i - 1);
+    await until(() => recorder.isDebuggerFree(7) === false);
+  }
+  assert.equal(modes(host).length, 12);
+  assert.equal(recorder.sessions.get(7).reattaches, 0);
+  await recorder.stopAll();
+});
+
+test('a video that needs the debugger waits for it, and starts once it is back', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const start = video.start;
+  const options = [];
+  video.start = async (session, post, option) => {
+    options.push(option);
+    if (option?.noScreencast) return option.later() ? 'later' : null;
+    return start(session, post);
+  };
+  const recorder = new Recorder(host, { reattachDelayMs: 5, reattachEveryMs: 20 }, video);
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab(), null, { video: true });
+  assert.equal(options.length, 1);
+  assert.match(options[0].noScreencast, /without the debugger/);
+  assert.equal(recorder.sessions.get(7).videoLater, true);
+  assert.equal(host.sent.filter((m) => m.type === 'video-start' || m.type === 'video-end').length, 0);
+  fake.attachError = null;
+  await until(() => host.sent.some((m) => m.type === 'video-start'));
+  assert.equal(options.length, 2);
+  assert.equal(options[1].noScreencast, null);
+  const types = host.sent.map((m) => m.mode ?? m.type);
+  assert.ok(types.indexOf('debugger') < types.indexOf('video-start'), types.join());
+  assert.equal(recorder.sessions.get(7).videoLater, false);
+  await recorder.stopAll();
+});
+
+test('a video that waited for the debugger in vain says why at the end', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  video.start = async (session, post, option) => (option?.later?.() ? 'later' : null);
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 }, video);
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab(), null, { video: true });
+  await recorder.stopAll();
+  const types = host.sent.map((m) => m.type);
+  const end = host.sent.find((m) => m.type === 'video-end');
+  assert.match(end.reason, /^could not start: Chrome did not let stepcast debug the tab at any point/);
+  assert.ok(types.indexOf('video-end') < types.indexOf('session-end'), types.join());
 });
 
 test('a hidden tab without the debugger asks Chrome again before a screenshot, and is captured through it when let in', async () => {
@@ -1774,7 +1869,7 @@ test('a start without the debugger tells the host what the recording will lack',
   assert.match(start.limits[0], /^Chrome refused the debugger: a frame of another extension .* is in the page\. /);
   assert.match(start.limits[0], /this tab is not: its screenshots are skipped/);
   assert.match(start.limits[0], /page replay are still recorded\.$/);
-  assert.match(start.limits[1], /^No video/);
+  assert.match(start.limits[1], /^The video starts only once Chrome lets stepcast debug the tab/);
   await recorder.stopAll();
   // A shown tab: screenshots only while it stays shown; no video asked, none said.
   const second = fakeHost();
@@ -2146,7 +2241,8 @@ test('a video asked for without the debugger is not filmed by screencast, and on
   };
   const recorder = new Recorder(host, { reattachDelayMs: 60_000 }, video);
   await recorder.start(tab(), null, { video: true });
-  assert.deepEqual(options, [{ noScreencast: null }]);
+  assert.equal(options.length, 1);
+  assert.equal(options[0].noScreencast, null);
   cutOff();
   await until(() => video.calls.some(([call]) => call === 'debugger-lost'));
   assert.match(video.calls.find(([call]) => call === 'debugger-lost')[2], /cut off the debugger/);

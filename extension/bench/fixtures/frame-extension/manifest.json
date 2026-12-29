@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "stepcast test: another extension's frame",
+  "version": "1.0",
+  "description": "For stepcast's e2e only: puts a frame of its own into pages, as an agent's overlay or a password manager does.",
+  "content_scripts": [{ "matches": ["http://127.0.0.1/*", "http://localhost/*"], "js": ["content.js"], "run_at": "document_start" }],
+  "web_accessible_resources": [{ "resources": ["frame.html"], "matches": ["<all_urls>"] }]
+}

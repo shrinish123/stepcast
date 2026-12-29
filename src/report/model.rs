@@ -703,7 +703,32 @@ impl Recording {
     pub fn console_omitted(&self) -> usize {
         self.totals.console - self.console.len()
     }
+
+    /// When the video started, after the recording did, if it started
+    /// [`VIDEO_LATE_MS`] or more after it; and whether it waited for Chrome's
+    /// debugger, which films a recording an agent starts: the recording began
+    /// without it, and the video started once it was back.
+    pub fn video_late_start(&self) -> Option<(Millis, bool)> {
+        let video = self.video.as_ref()?;
+        if video.started_at - self.started_at < VIDEO_LATE_MS {
+            return None;
+        }
+        let waited = self.debugger_free.first().is_some_and(|first| {
+            first.from - self.started_at < VIDEO_LATE_MS
+                && first.to.is_some_and(|back| {
+                    back <= video.started_at && video.started_at - back < VIDEO_AFTER_DEBUGGER_MS
+                })
+        });
+        Some((video.started_at, waited))
+    }
 }
+
+/// A video that starts this long after the recording or more is said to
+/// start late (see [`Recording::video_late_start`]).
+pub const VIDEO_LATE_MS: Millis = 2000.0;
+/// How soon a video that waited for the debugger starts once it is back: its
+/// first frame, within the video's start timeout.
+const VIDEO_AFTER_DEBUGGER_MS: Millis = 6000.0;
 
 /// How soon after a click a submit is that click's (its form's submit
 /// button), not a second act.

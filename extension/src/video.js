@@ -37,7 +37,8 @@
 //   frame, a password manager's, came into the page), holding its last
 //   picture, and goes on when the recorder gets the debugger back; one not
 //   back within RESUME_WINDOW_MS stops, with the reason. One that would
-//   start that way does not start.
+//   start that way starts when the recorder gets the debugger back (its
+//   `later` option), and the host hears of it only then.
 //
 // What survives what: the document keeps encoding if the worker is
 // suspended, but the worker cannot be suspended while it records (the host
@@ -146,6 +147,8 @@ class Recording {
     this.source = null;
     /** Whether the host has been sent the video-start. */
     this.announced = false;
+    /** Whether the offscreen document was asked to start it. */
+    this.toldDocument = false;
     /** Pieces that came before the video-start was sent. */
     this.early = [];
     this.stopping = false;
@@ -217,12 +220,16 @@ export class VideoCapture {
    * and the recording goes on without it.
    * @param {{id: string, target: {tabId: number}}} session
    * @param {(message: object) => boolean} post sends a message to the host
-   * @param {{noScreencast?: string | null}} [options] `noScreencast` says why
-   *   the screencast cannot film the tab (it is recorded without the
-   *   debugger): without tab capture, there is then no video
-   * @returns {Promise<'tab' | 'screencast' | null>} how it is filmed, or null
+   * @param {{noScreencast?: string | null, later?: () => boolean}} [options]
+   *   `noScreencast` says why the screencast cannot film the tab (it is
+   *   recorded without the debugger): without tab capture, there is then
+   *   no video. `later` says, when the start fails, whether the recorder
+   *   will start it again once the debugger is back: the host is then told
+   *   nothing yet
+   * @returns {Promise<'tab' | 'screencast' | 'later' | null>} how it is
+   *   filmed, 'later' when it waits for the debugger, or null
    */
-  async start(session, post, { noScreencast = null } = {}) {
+  async start(session, post, { noScreencast = null, later = null } = {}) {
     if (this.recordings.has(session.id)) return this.recordings.get(session.id).source;
     const recording = new Recording(session.id, session.target, post);
     this.recordings.set(session.id, recording);
@@ -232,6 +239,7 @@ export class VideoCapture {
       if (!streamId && noScreencast) throw new Error(noScreencast);
       recording.source = streamId ? 'tab' : 'screencast';
       if (recording.stopping) throw new Error(STOPPED_FIRST);
+      recording.toldDocument = true;
       const started = withTimeout(
         chrome.runtime.sendMessage({ target: VIDEO_TARGET, type: 'start', session: session.id, source: recording.source, streamId, size }),
         this.timeouts.start,
@@ -260,9 +268,23 @@ export class VideoCapture {
       if (recording.stopping) this.tell(recording, 'stop', { reason: 'stopped' });
       return recording.source;
     } catch (error) {
+      // Only before the document heard of it: a start it began may still
+      // end there, and could end the next one's (a limit: a debugger cut
+      // off while a screencast waits for its first frame ends the video).
+      if (!recording.toldDocument && !recording.stopping && this.recordings.get(session.id) === recording && later?.()) {
+        this.dropUntold(recording);
+        return 'later';
+      }
       this.failed(recording, error);
       return null;
     }
+  }
+
+  /** Forgets a start neither the document nor the host heard of: it starts again later. */
+  dropUntold(recording) {
+    this.recordings.delete(recording.id);
+    recording.done.resolve();
+    if (this.recordings.size === 0) this.closeDocument();
   }
 
   /**

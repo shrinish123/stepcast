@@ -29,14 +29,21 @@
 // as 1Password put one into pages with a password field. So a refused attach
 // does not fail the start, and a detach does not end the recording while the
 // tab is still open: it goes on without the debugger, from APIs that need
-// none, until the debugger can be attached again (tried REATTACH_LIMIT times
-// at most: after REATTACH_DELAY_MS, then after each new page). Only a closed
-// tab, the debugging banner cancelled (`canceled_by_user`), a stop or the
-// host leaving end it. Attempts Chrome refuses do not count towards that
-// limit: they show nothing and take under 3 ms. A tab that is not the one
-// showing in its window (an agent's tab, usually) is also tried again
-// before each of its screenshots, as nothing else can capture it: the frame
-// that kept the debugger out may have gone. Without the debugger:
+// none, until the debugger can be attached again. Chrome is asked again
+// until the recording ends: REATTACH_FIRST_MS after the debugger went, then
+// twice as long each time, up to once every REATTACH_EVERY_MS, so the
+// debugger is back within about a second of the frame leaving (an agent's
+// "working here" overlay comes and goes between its actions); after each
+// new page, and, for a tab that is not the one showing in its window (an
+// agent's tab, usually), before each of its screenshots, as nothing else
+// can capture it. Attempts Chrome refuses show nothing and take under 3 ms.
+// One it lets through shows Chrome's debugging banner again, unless it came
+// within BANNER_STAYS_MS of the cut-off, while the banner is still up: only
+// those that brought the banner back count towards REATTACH_LIMIT, after
+// which only the quick ones are tried. Only a closed tab, the debugging
+// banner cancelled (`canceled_by_user`), a stop or the host leaving end the
+// recording. No extension can keep the debugger while such a frame is in
+// the page (see BANNER_STAYS_MS for what was tried). Without the debugger:
 // - network requests come from chrome.webRequest (src/network-log.js):
 //   URLs, methods, statuses, headers, request bodies, the server's address
 //   and when each event came, but no response bodies: reading them from the
@@ -49,7 +56,9 @@
 //   them;
 // - page changes come from chrome.tabs.onUpdated;
 // - steps come from the step listener, as with the debugger;
-// - a video filmed by tab capture goes on, but a screencast stops.
+// - a video filmed by tab capture goes on, and a screencast pauses until
+//   the debugger is back; one that would start as a screencast starts when
+//   the debugger comes back, and only if it does.
 // The host is sent a capture-mode message each time the recording changes
 // mode, with the reason, so the report says which stretch was recorded how.
 //
@@ -339,16 +348,33 @@ const SCREENSHOT_TIMEOUT_MS = 3000;
 const ENVIRONMENT_END_TIMEOUT_MS = 500;
 
 // Attaches Chrome lets through again, in all, to a tab recorded without the
-// debugger. Each shows Chrome's debugging banner, which resizes the page
-// (by 56 px in Chrome for Testing 160), and is cut off again whenever the
-// other extension's frame comes back, so the banner would come and go. An
-// attempt Chrome refuses shows no banner and leaves the page as it is: it
-// does not count (measured in Chrome for Testing: 0.2 ms at the median,
-// under 3 ms, with no change to the page's size).
+// debugger, that brought its debugging banner back. The banner resizes the
+// page (by 56 px in Chrome for Testing 160), and the debugger is cut off
+// again whenever the other extension's frame comes back, so the banner
+// would come and go. An attempt Chrome refuses shows no banner and leaves
+// the page as it is: it does not count (measured in Chrome for Testing:
+// 0.2 ms at the median, under 3 ms, with no change to the page's size).
 const REATTACH_LIMIT = 3;
-// The first attempt comes this long after the debugger was cut off; the
-// others after each new page has loaded.
-const REATTACH_DELAY_MS = 1000;
+// Chrome keeps the banner up for 5 s after this extension's last detach
+// (ExtensionDevToolsInfoBarDelegate::kAutoCloseDelay), and an attach within
+// that time keeps it: the page does not change size. An attach that comes
+// within this long of the cut-off (with a margin) does not count towards
+// REATTACH_LIMIT, and is tried after it too.
+//
+// Nothing keeps the debugger while the frame is in: Chrome checks every
+// frame of the page (ExtensionMayAttachToRenderFrameHost) when an
+// extension attaches to it, whether by tab or by the page's target ID, and
+// detaches it when a frame of another extension starts loading in it
+// (RenderFrameDevToolsAgentHost::OnNavigationRequestWillBeSent), whatever
+// domains are enabled and whatever Target.setAutoAttach filters out. Only
+// the --extensions-on-extension-urls switch, which Chrome must be started
+// with, lifts it.
+const BANNER_STAYS_MS = 4000;
+// While without the debugger, Chrome is asked again this long after the
+// cut-off (or the start), then twice as long each time, up to once every
+// REATTACH_EVERY_MS until the recording ends.
+const REATTACH_FIRST_MS = 100;
+const REATTACH_EVERY_MS = 1000;
 /** Network requests the debugger reported that are left out (see isNoiseEvent), remembered to leave out their other events too. */
 const MAX_NOISE_IDS = 10000;
 // A stop waits this long at most for the response bodies being read, so the
@@ -530,7 +556,7 @@ class DebuggerRefused extends Error {
   }
 }
 
-const OTHER_EXTENSION_FRAME = 'a frame of another extension (a password manager, say) is in the page';
+const OTHER_EXTENSION_FRAME = 'a frame of another extension (a password manager\'s, or an agent\'s "working here" overlay) is in the page';
 
 /** Why Chrome refused to attach the debugger, from its error, said for people. */
 export function refusalReason(error) {
@@ -577,11 +603,13 @@ export const PAGE_LEFT =
 const RECORDED_STILL = 'Steps, requests, console messages and the page replay are still recorded.';
 const SHOTS_HIDDEN =
   'Without it, Chrome captures a tab only while it is the one showing in its window, and this tab is not: its screenshots ' +
-  'are skipped unless it is shown, or Chrome lets stepcast debug it again (asked before each screenshot and after each new page).';
+  'are skipped unless it is shown, or Chrome lets stepcast debug it again (asked every second, and before each screenshot).';
 const SHOTS_WHILE_SHOWN =
-  'Without it, Chrome captures a tab only while it is the one showing in its window: screenshots are skipped while another tab is in front.';
+  'Without it, Chrome captures a tab only while it is the one showing in its window: screenshots are skipped while another tab is in front, ' +
+  'until Chrome lets stepcast debug it again (asked every second).';
 const NO_VIDEO =
-  'No video either, most likely: Chrome films a tab for stepcast through the debugger, or through tab capture, which it allows only on a tab the stepcast popup was opened on.';
+  'The video starts only once Chrome lets stepcast debug the tab (asked again every second): Chrome films a tab for stepcast through the debugger, or through tab capture, which it allows only on a tab the stepcast popup was opened on.';
+const VIDEO_NEVER_STARTED = `could not start: Chrome did not let stepcast debug the tab at any point after the video was asked for, and ${NO_SCREENCAST.replace('the tab is recorded without the debugger, and ', '')}`;
 
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
 const STILL_SAVING = 'this tab is still saving its last recording; try again in a moment';
@@ -764,9 +792,19 @@ class Session {
     this.noDebuggerReason = null;
     /** Chrome's reason for the last detach. */
     this.detachReason = null;
-    /** Attempts made to attach the debugger again. */
+    /** Attaches Chrome let through again that brought its debugging banner back (see BANNER_STAYS_MS). */
     this.reattaches = 0;
     this.pendingReattach = null;
+    /** When the next attempt is due, while one is pending, and how long the wait before it was. */
+    this.reattachDueAt = 0;
+    this.reattachWait = 0;
+    /** When Chrome last cut the debugger off, or null. */
+    this.cutOffAt = null;
+    /**
+     * A video asked for that waits for the debugger, which films it: it
+     * starts when the debugger is back (see startVideo).
+     */
+    this.videoLater = false;
     /** The attempt to attach the debugger again under way, if any (see reattach). */
     this.reattaching = null;
     /** The tab's requests from chrome.webRequest, while without the debugger. */
@@ -855,7 +893,7 @@ export class Recorder {
   /**
    * @param {import('./native-host.js').NativeHost} host
    * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object,
-   *   reattachDelayMs?: number, visibleTabIntervalMs?: number, bodyTimeoutMs?: number, bodyDrainMs?: number,
+   *   reattachDelayMs?: number, reattachEveryMs?: number, bannerStaysMs?: number, visibleTabIntervalMs?: number, bodyTimeoutMs?: number, bodyDrainMs?: number,
    *   expandTimeoutMs?: number, childResumeTimeoutMs?: number, childSessions?: boolean}} [timeouts]
    *   for tests; `settle` is the
    *   Settler's options (src/settle.js); `childSessions` whether to record
@@ -874,7 +912,9 @@ export class Recorder {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
       shot: timeouts.shotTimeoutMs ?? SCREENSHOT_TIMEOUT_MS,
-      reattach: timeouts.reattachDelayMs ?? REATTACH_DELAY_MS,
+      reattach: timeouts.reattachDelayMs ?? REATTACH_FIRST_MS,
+      reattachEvery: timeouts.reattachEveryMs ?? Math.max(REATTACH_EVERY_MS, timeouts.reattachDelayMs ?? 0),
+      bannerStays: timeouts.bannerStaysMs ?? BANNER_STAYS_MS,
       body: timeouts.bodyTimeoutMs ?? BODY_TIMEOUT_MS,
       bodyDrain: timeouts.bodyDrainMs ?? BODY_DRAIN_MS,
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
@@ -1031,20 +1071,36 @@ export class Recorder {
     // start screenshot is taken: a page full of busy ones would otherwise
     // hold it up, on a loaded CPU, past its timeout.
     if (this.isCurrent(session) && !session.stopping && session.debugger === 'attached') await this.autoAttach(session).catch(() => {});
-    if (video && this.isCurrent(session) && !session.stopping) {
-      let how = null;
-      try {
-        how = await this.video.start(session, (message) => this.post(session, message), {
-          noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
-        });
-      } finally {
-        // The popup says why the video asked for is missing. Taken however
-        // the start went, so no failure is left behind for an ended session.
-        const failure = this.video.takeFailure?.(session.id) ?? null;
-        if (how === null && failure && this.isCurrent(session)) session.videoFailure = failure;
-      }
-    }
+    if (video) await this.startVideo(session);
     await topFrame;
+  }
+
+  /**
+   * Starts the video of `session`: by tab capture where Chrome allows it,
+   * otherwise as a screencast, through the debugger. Without the debugger,
+   * and without tab capture, it waits for the debugger (`videoLater`), and
+   * starts when it is back (see reattachNow); so does one whose start
+   * Chrome cut the debugger off during.
+   */
+  async startVideo(session) {
+    session.videoLater = false;
+    if (!this.isCurrent(session) || session.stopping) return;
+    let how = null;
+    try {
+      how = await this.video.start(session, (message) => this.post(session, message), {
+        noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
+        later: () => this.isCurrent(session) && !session.stopping && session.debuggerFree,
+      });
+    } finally {
+      // The popup says why the video asked for is missing. Taken however
+      // the start went, so no failure is left behind for an ended session.
+      const failure = this.video.takeFailure?.(session.id) ?? null;
+      if (how === null && failure && this.isCurrent(session)) session.videoFailure = failure;
+    }
+    if (how !== 'later' || !this.isCurrent(session) || session.stopping) return;
+    session.videoLater = true;
+    // The debugger came back while the start found out it had gone.
+    if (session.debugger === 'attached') await this.startVideo(session);
   }
 
   /** Times the screenshots of `session`'s steps. */
@@ -1162,7 +1218,6 @@ export class Recorder {
     for (const message of session.notRecordedWaiting.splice(0)) this.post(session, message);
     if (session.debuggerFree) {
       this.goWithoutDebugger(session, session.noDebuggerReason);
-      // A page that never loads another (a single-page app) gets one try too.
       this.scheduleReattach(session, this.timeouts.reattach);
     }
   }
@@ -2519,6 +2574,7 @@ export class Recorder {
       this.post(session, messages.captureMode(session.id, t, 'no-debugger', detachReason(reason)));
       return;
     }
+    session.cutOffAt = t;
     this.goWithoutDebugger(session, detachReason(reason), t);
     this.armPageConsole(session);
     this.scheduleReattach(session, this.timeouts.reattach);
@@ -2706,15 +2762,43 @@ export class Recorder {
     return true;
   }
 
-  /** Tries to attach the debugger again after `delay` ms, unless Chrome let it through REATTACH_LIMIT times already. */
+  /**
+   * Tries to attach the debugger again after `delay` ms (sooner if an
+   * attempt is due sooner already), and while Chrome refuses, again and
+   * again (see REATTACH_FIRST_MS), until the recording ends or may not
+   * attach again (see mayReattach).
+   */
   scheduleReattach(session, delay) {
     // Not before the recording went on without it (debuggerLost is still checking the tab).
     if (!session.network) return;
-    if (session.reattaches >= REATTACH_LIMIT || session.pendingReattach !== null || session.debugger !== 'detached') return;
-    session.pendingReattach = setTimeout(() => {
+    if (session.debugger !== 'detached' || session.stopping || !this.mayReattach(session)) return;
+    const due = Date.now() + delay;
+    if (session.pendingReattach !== null) {
+      if (session.reattachDueAt <= due) return;
+      clearTimeout(session.pendingReattach);
+    }
+    session.reattachWait = delay;
+    session.reattachDueAt = due;
+    session.pendingReattach = setTimeout(async () => {
       session.pendingReattach = null;
-      this.reattach(session);
+      await this.reattach(session).catch(() => {});
+      if (!this.isCurrent(session)) return;
+      const wait = Math.min(Math.max(session.reattachWait * 2, REATTACH_FIRST_MS), this.timeouts.reattachEvery);
+      this.scheduleReattach(session, wait);
     }, delay);
+  }
+
+  /**
+   * Whether an attach Chrome lets through now would not bring its debugging
+   * banner back (see BANNER_STAYS_MS).
+   */
+  bannerStillUp(session) {
+    return session.cutOffAt !== null && Date.now() - session.cutOffAt < this.timeouts.bannerStays;
+  }
+
+  /** Whether the debugger may be attached again to `session` (see REATTACH_LIMIT). */
+  mayReattach(session) {
+    return session.reattaches < REATTACH_LIMIT || this.bannerStillUp(session);
   }
 
   /**
@@ -2738,12 +2822,13 @@ export class Recorder {
   async reattachNow(session) {
     const { tabId } = session.target;
     if (!this.isCurrent(session) || session.stopping || session.debugger !== 'detached' || this.lingering.has(tabId)) return;
-    if (session.reattaches >= REATTACH_LIMIT) return;
+    if (!this.mayReattach(session)) return;
     session.debugger = 'attaching';
     // The children of the last attach went with it.
     this.forgetChildren(session);
     const stillWanted = () => this.isCurrent(session) && !session.stopping && session.debugger === 'attaching';
     let gaveUp = false;
+    let wentThrough = false;
     const attempt = (async () => {
       try {
         await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
@@ -2757,7 +2842,8 @@ export class Recorder {
         await detach(session.target).catch(() => {});
         await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
       }
-      session.reattaches += 1;
+      if (!this.bannerStillUp(session)) session.reattaches += 1;
+      wentThrough = true;
       noteAttached(tabId, true);
       if (gaveUp || !stillWanted()) {
         // The stop or the session's end has detached already, or will not.
@@ -2785,8 +2871,11 @@ export class Recorder {
     if (!attached) {
       gaveUp = true;
       if (session.debugger === 'attaching') session.debugger = 'detached';
-      // A late attach is undone (detachQuietly forgets the note); still without the debugger.
-      settled.then(() => this.keepNoted(session));
+      // A late attach is undone (detachQuietly forgets the note); still without
+      // the debugger. A refused one, every second, changed nothing.
+      settled.then(() => {
+        if (wentThrough) this.keepNoted(session);
+      });
       return;
     }
     let enabled = false;
@@ -2816,8 +2905,9 @@ export class Recorder {
     }
     session.debugger = 'attached';
     this.backToDebugger(session);
-    // A screencast video paused when the debugger went goes on.
-    this.video.debuggerBack(session.id);
+    // A screencast video paused when the debugger went goes on, and one that waited for it starts.
+    if (session.videoLater) this.startVideo(session);
+    else this.video.debuggerBack(session.id);
   }
 
   /**
@@ -2994,6 +3084,7 @@ export class Recorder {
     this.stopWithoutDebugger(session);
     const tellHost = () => {
       if (session.announced && this.hostKnows(session)) {
+        if (session.videoLater) this.host.send(messages.videoEnd(session.id, t, VIDEO_NEVER_STARTED));
         const given = session.details ? messages.details(session.id, t, session.details) : null;
         if (given) this.host.send(given);
         this.host.send(messages.sessionEnd(session.id, t, reason));
@@ -3307,7 +3398,7 @@ export class Recorder {
     if (await tabShown(session.target.tabId)) return false;
     let attempt = null;
     if (session.debugger === 'attaching') attempt = session.reattaching;
-    else if (session.debugger === 'detached' && session.reattaches < REATTACH_LIMIT) attempt = this.reattach(session);
+    else if (session.debugger === 'detached' && this.mayReattach(session)) attempt = this.reattach(session);
     if (!attempt) return false;
     try {
       await withTimeout(attempt, this.timeouts.shot, 'attaching the debugger again for the screenshot timed out');

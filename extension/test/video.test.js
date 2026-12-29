@@ -505,6 +505,22 @@ test('without the debugger a tab that tab capture refuses gets no video, and the
   assert.equal(video.has('s1'), false);
 });
 
+test('without the debugger or tab capture, a video the recorder will start later tells nothing yet, and can start then', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  fake.captureRefused = true;
+  assert.equal(await video.start(session, host.post, { noScreencast: 'the tab is recorded without the debugger', later: () => true }), 'later');
+  assert.deepEqual(host.types(), []);
+  assert.deepEqual(fake.commands, [], 'no screencast was asked for');
+  assert.equal(documentTypes().includes('start'), false);
+  assert.equal(video.has('s1'), false);
+  assert.equal(video.takeFailure('s1'), null);
+  // The debugger is back: it starts as a screencast, and the host hears of it now.
+  assert.equal(await video.start(session, host.post, { later: () => false }), 'screencast');
+  assert.deepEqual(host.types(), ['video-start']);
+  await video.stop('s1');
+});
+
 test('without the debugger tab capture still films the tab', async () => {
   const video = new VideoCapture();
   const host = fakeHost();
