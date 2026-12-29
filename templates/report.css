@@ -317,24 +317,66 @@
   .replay-stage { position: relative; overflow: hidden; min-height: 160px; max-height: 70vh; margin-inline: auto; background: var(--color-surface-container-high); }
   .replay-stage .replayer-wrapper { transform-origin: 0 0; }
   .replay-stage iframe { display: block; border: 0; background: #ffffff; }
-  .replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
-  .replay-controls[hidden] { display: none; }
-  :root.scripted .replay-controls[hidden] { display: flex; visibility: hidden; }
-  .replay-play { min-width: 88px; }
-  .replay-track { position: relative; flex: 1 1 200px; padding-bottom: 8px; }
+  /* The controls under a player: its position bar, then one row of buttons. */
+  /* The controls fit the player's own width (the divider changes it, not
+     only the window's): a container for the rules below. */
+  .replay-controls, .video-controls { container: player-controls / inline-size; display: grid; gap: 4px; padding: 8px var(--space-panel-x) 10px; border-top: 1px solid var(--color-outline-variant); }
+  .replay-controls[hidden], .video-controls[hidden] { display: none; }
+  :root.scripted .replay-controls[hidden], :root.scripted .video-controls[hidden] { display: grid; visibility: hidden; }
+  /* Buttons keep their size; when the row runs out of room it wraps, the
+     speed, link and full screen buttons moving together, never alone. */
+  .player-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+  .player-row > *, .player-end > * { flex: none; }
+  .player-end { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+  .replay-play { min-width: 84px; }
+  /* The problems' dots sit in a lane above the bar, clear of its thumb. */
+  .replay-track { position: relative; padding: 20px 0 8px; }
+  .replay-track .player-problem { top: 9px; }
   .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-on-surface); }
-  .replay-marks { position: absolute; left: 0; right: 0; bottom: -2px; height: 10px; pointer-events: none; }
-  /* Each mark is a 2px line with a wider area to click. */
-  .replay-mark { position: absolute; top: 0; width: 10px; height: 10px; margin-left: -5px; padding: 0; border: 0; background: none; pointer-events: auto; cursor: pointer; }
-  .replay-mark:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
-  .replay-mark::before { content: ""; position: absolute; left: 4px; top: 2px; width: 2px; height: 6px; border-radius: 1px; background: var(--color-outline); }
-  .replay-mark:hover::before { background: var(--color-on-surface); height: 8px; top: 1px; }
-  .replay-mark.problem { z-index: 1; }
-  .replay-mark.problem::before { background: var(--color-error); }
-  .replay-time { color: var(--color-on-surface-variant); font-size: 13px; }
+  /* Marks over the position bar: a tick under it for each step and note,
+     and a red dot on it for problems, one dot with a count for those close
+     together. */
+  .player-marks { position: absolute; left: 0; right: 0; top: 0; bottom: 0; pointer-events: none; }
+  /* A step's tick: a 2px line with a wider area to click. */
+  .player-tick { position: absolute; bottom: 0; width: 8px; height: 8px; margin-left: -4px; pointer-events: auto; cursor: pointer; }
+  .player-tick::before { content: ""; position: absolute; left: 3px; bottom: 0; width: 2px; height: 6px; border-radius: 1px; background: var(--color-outline); }
+  .player-tick:hover::before { height: 8px; background: var(--color-on-surface); }
+  .player-problem { position: absolute; top: 50%; z-index: 1; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; margin: -8px 0 0 -8px; font: inherit; font-size: 10px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; color: var(--color-surface-container); background: var(--color-error); border: 2px solid var(--color-surface-container); border-radius: var(--radius-full); pointer-events: auto; cursor: pointer; }
+  .player-problem:hover { background: color-mix(in srgb, var(--color-error) 82%, var(--color-on-surface)); }
+  .player-problem:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
+  .player-problem:empty { min-width: 14px; height: 14px; margin: -7px 0 0 -7px; padding: 0; }
+  .replay-time { color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; }
+  /* What the step at the playhead did, on one line; it holds its height when empty. */
+  /* At least 12 characters of caption on the buttons' line, else a line of its own. */
+  .player-row > .player-caption { flex: 1 1 0; min-width: 12em; height: 20px; overflow: hidden; color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
   /* One button that steps through the speeds; a fixed width, so the row
      never moves when its label changes. */
-  .replay-speed { width: 52px; padding: 0; }
+  .replay-speed { width: 44px; padding: 0; }
+  .player-link-time { display: inline-block; min-width: 4.2ch; text-align: left; }
+  /* The video's own controls play it; under it, its moment among the steps:
+     a thin bar that fills as it plays, with the same marks. */
+  /* As on the replay: the problems' dots in a lane above the line, the
+     steps' ticks below it, so each can be clicked. */
+  .video-track { position: relative; height: 34px; cursor: pointer; touch-action: none; user-select: none; }
+  .video-track::before { content: ""; position: absolute; left: 0; right: 0; top: 22px; height: 2px; border-radius: 1px; background: var(--color-outline-variant); }
+  .video-progress { position: absolute; left: 0; right: 0; top: 22px; height: 2px; border-radius: 1px; background: var(--color-on-surface); transform: scaleX(0); transform-origin: 0 0; }
+  .video-track .player-problem { top: 9px; }
+  /* Full screen: the stage takes the room, the controls stay under it. */
+  .replay:fullscreen, .video-panel:fullscreen { display: flex; flex-direction: column; border: 0; border-radius: 0; }
+  .replay:fullscreen .replay-stage { flex: 1 1 auto; width: 100%; max-height: none; aspect-ratio: auto !important; }
+  .video-panel:fullscreen video { flex: 1 1 auto; min-height: 0; max-height: none; aspect-ratio: auto !important; }
+  /* A narrow player: the link shows its icon only, and the caption takes
+     a line of its own rather than shrinking away. */
+  @container player-controls (max-width: 600px) {
+    .player-link-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .player-link { width: var(--control-h-sm); padding: 0; }
+    .player-row > .player-caption { order: 1; flex-basis: 100%; }
+  }
+  /* Narrower still: Play shows its icon only. */
+  @container player-controls (max-width: 380px) {
+    .replay-play { min-width: 0; width: var(--control-h-sm); padding: 0; }
+    .replay-play-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  }
   .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
   /* Without a replay or a video, the screenshots in the player's place:
      one at a time, the one at or after the moment a step asks for. */

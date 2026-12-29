@@ -164,7 +164,7 @@ pub struct ReportPage<'a> {
     /// Reasons the report may not show everything that happened.
     pub notices: Vec<String>,
     pub timeline: Vec<TimelineRow>,
-    /// Failed requests and console errors, marked under the replay's position bar.
+    /// Failed requests and console errors, marked on the players' position bars.
     pub problems: Vec<ProblemMark>,
     /// The screenshots, shown in the player's place without a replay or a
     /// video, and left out of the page with one.
@@ -255,6 +255,8 @@ pub struct TimelineRow {
 /// network or console row with its details.
 pub struct ProblemMark {
     pub at: i64,
+    /// When, as the panes' rows say it (`1.6s`), for the mark's label.
+    pub time: String,
     pub title: String,
     pub target: String,
 }
@@ -1110,6 +1112,7 @@ fn problem_marks(rec: &Recording) -> Vec<ProblemMark> {
             match entry {
                 Entry::ConsoleError { index, .. } => Some(ProblemMark {
                     at,
+                    time: relative(entry.at(), start),
                     title: format!(
                         "Console error: {}",
                         truncate(&rec.console[*index].text, MAX_TIMELINE_TEXT)
@@ -1118,6 +1121,7 @@ fn problem_marks(rec: &Recording) -> Vec<ProblemMark> {
                 }),
                 Entry::FailedRequest { index, .. } => Some(ProblemMark {
                     at,
+                    time: relative(entry.at(), start),
                     title: format!("Request failed: {}", status_label(&rec.requests[*index])),
                     target: request_id(*index),
                 }),
@@ -2182,7 +2186,7 @@ mod tests {
         let html = page.render().unwrap();
         assert!(!html.contains(r##"<a class="jump" href="#request-1""##));
         // Without a replay there is no position bar to mark them on.
-        assert!(!html.contains("replay-problems"));
+        assert!(!html.contains(r#"class="media-problems""#));
         assert!(html.contains(r#"id="network-data""#));
         assert!(html.contains(r#"id="console-data""#));
     }
