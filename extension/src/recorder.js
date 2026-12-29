@@ -105,7 +105,7 @@ import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { Navigations } from './navigation.js';
-import { MAX_ASSET_BYTES, absoluteCss, readReplayAsset } from './replay-assets.js';
+import { MAX_ASSET_BYTES, absoluteCss, fetchStylesheet, readReplayAsset } from './replay-assets.js';
 import { CHILD_LIMITS, NETWORK_BODY_BYTES, PAGE_LIMITS, ResponseBodies } from './response-bodies.js';
 import { captureParams, looksUnchanged, readScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
@@ -304,6 +304,12 @@ export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
  * (src/host/replay.rs), which saves no more.
  */
 export const ASSET_BUDGET_UNITS = 8 * 1024 * 1024;
+/**
+ * The part of ASSET_BUDGET_UNITS that images and fonts leave to
+ * stylesheets: without its stylesheets a replay is unstyled, which is worse
+ * than one missing some of its images, and a page's images come first.
+ */
+export const STYLE_RESERVE_UNITS = 3 * 1024 * 1024;
 /** Responses the page received that a session remembers, for their bodies (see replayAsset). */
 const KEPT_RESPONSES = 2000;
 /**
@@ -2210,6 +2216,11 @@ export class Recorder {
       this.onChildChanged(session, params?.targetInfo);
       return;
     }
+    // The stylesheets of the page, told of while sheetText reads one.
+    if (method === 'CSS.styleSheetAdded') {
+      if (!source.sessionId) session.sheetHeaders?.push(params?.header);
+      return;
+    }
     if (typeof source.sessionId === 'string') {
       this.onChildEvent(session, source.sessionId, method, params);
       return;
@@ -2908,41 +2919,51 @@ export class Recorder {
    * An asset of the page for the replay, which content/replay-assets.js in
    * `tabId`'s frame `frameId` asked for: the body of a response the page
    * received while the debugger was attached (Network.getResponseBody,
-   * which makes no request; see src/replay-assets.js). Nothing is ever
-   * fetched, and what the page loaded before the debugger was attached is
-   * not to be had. Answers `{off: true}` while the debugger is not attached
-   * and `{full: true}` once the asset budget is nearly spent, so the page
-   * stops asking. The page gets a token to put in its replay event in the
-   * asset's place (see fillAssets), and a stylesheet's text, made absolute,
-   * to look through; one read already comes back marked `again`, for the
-   * fonts and images the next page finds in it, and is not sent again.
-   * Null when the tab's replay is not recorded, the asset was read already,
-   * would not fit, or cannot be read.
+   * which makes no request; see src/replay-assets.js). A stylesheet the
+   * debugger has no response for is read as Chrome parsed it when it was
+   * loaded before the debugger was attached (sheetText), and fetched again,
+   * without cookies, without the debugger (fetchStylesheet); nothing else
+   * is ever fetched, and the images and fonts the page loaded
+   * before the debugger was attached are not to be had. Answers `{off:
+   * true}` to an image or font asked for while the debugger is not
+   * attached, or once images and fonts have spent their part of the budget
+   * (they leave STYLE_RESERVE_UNITS to stylesheets), so the page stops
+   * asking for them, and `{full: true}` once the whole budget is nearly
+   * spent, so it stops asking. The page gets a token to put in its replay
+   * event in the asset's place (see fillAssets), and a stylesheet's text,
+   * made absolute, to look through; one read already comes back marked
+   * `again`, for the fonts and images the next page finds in it, and is not
+   * sent again. Null when the tab's replay is not recorded, the asset was
+   * read already, would not fit, or cannot be read.
    * @param {{url?: unknown, kind?: unknown}} request
    */
   async replayAsset(tabId, frameId, request) {
     const session = this.sessions.get(tabId);
     const wanted = (s) => s && this.isCurrent(s) && !s.pageDisarmed && !s.replayFull;
     if (frameId !== 0 || !wanted(session)) return null;
-    if (session.debugger !== 'attached') return { off: true };
+    const style = request?.kind === 'style';
+    const attached = session.debugger === 'attached';
+    if (!style && !attached) return { off: true };
     if (ASSET_BUDGET_UNITS - session.assetUnits < ASSET_BUDGET_SLACK) return { full: true };
+    const budget = style ? ASSET_BUDGET_UNITS : ASSET_BUDGET_UNITS - STYLE_RESERVE_UNITS;
+    if (!style && budget - session.assetUnits < ASSET_BUDGET_SLACK) return { off: true };
     // A fragment (`icons.svg#star`) names part of what was loaded.
     const url = typeof request?.url === 'string' ? request.url.split('#')[0] : null;
     if (!url) return null;
-    const response = session.responses.get(url);
-    if (!response) return null;
+    const response = attached ? session.responses.get(url) : undefined;
+    if (!response) return style ? this.unseenStyle(session, url, wanted) : null;
     // By response and by URL: the URL asked for and the one a redirect ended
     // at are one asset, and one a later page loads again was sent already.
     const again = session.assetsRead.has(response.id) || session.assetUrls.has(url) || session.assetUrls.has(response.url);
-    if (again && request.kind !== 'style') return null;
+    if (again && !style) return null;
     // Not read in full only to be dropped: past the asset limit, or the budget.
     const units = Math.ceil(response.size / 3) * 4;
-    if (response.size > MAX_ASSET_BYTES || (!again && session.assetUnits + units > ASSET_BUDGET_UNITS)) return null;
+    if (response.size > MAX_ASSET_BYTES || (!again && session.assetUnits + units > budget)) return null;
     session.assetsRead.add(response.id);
     const { target } = session;
     // Checked again in turn: the reads before it may have spent the budget.
     const read = session.assetRead.then(() =>
-      wanted(session) && (again || session.assetUnits + units <= ASSET_BUDGET_UNITS)
+      wanted(session) && (again || session.assetUnits + units <= budget)
         ? readReplayAsset(request, {
             body: () => chrome.debugger.sendCommand(target, 'Network.getResponseBody', { requestId: response.id }),
           })
@@ -2955,14 +2976,75 @@ export class Recorder {
     if (!asset || !wanted(session)) return null;
     if (asset.text !== undefined) asset.text = absoluteCss(asset.text, response.url ?? url);
     if (again) return { text: asset.text, again: true };
+    return this.keepAsset(session, asset, [url, response.url ?? url], budget);
+  }
+
+  /**
+   * A stylesheet the debugger has no response for (see replayAsset), as
+   * replayAsset answers: with the debugger, its text as Chrome parsed it
+   * (sheetText); without it, or when Chrome has no such sheet, fetched again
+   * without cookies. One sent already is read again only for its fonts and
+   * images, which only the debugger can read.
+   */
+  async unseenStyle(session, url, wanted) {
+    const again = session.assetUrls.has(url);
+    if (again && session.debugger !== 'attached') return null;
+    // One at a time, as the debugger's reads are.
+    const read = session.assetRead.then(async () => {
+      if (!wanted(session)) return null;
+      const text = session.debugger === 'attached' ? await this.sheetText(session, url) : null;
+      return text !== null ? { text, url } : fetchStylesheet(url);
+    });
+    session.assetRead = read.catch(() => null);
+    const found = await read;
+    if (!found || !wanted(session)) return null;
+    const asset = { text: absoluteCss(found.text, found.url) };
+    if (again || session.assetUrls.has(found.url)) return { text: asset.text, again: true };
+    return this.keepAsset(session, asset, [url, found.url], ASSET_BUDGET_UNITS);
+  }
+
+  /**
+   * The text of the top document's stylesheet loaded from `url`, as Chrome
+   * parsed it (CSS.getStyleSheetText), for one loaded before the debugger
+   * was attached; null when there is none, or it is larger than
+   * MAX_ASSET_BYTES. The CSS domain is enabled only for this, as it tells of
+   * every stylesheet of the page as it is enabled, and costs the page while
+   * it is on.
+   */
+  async sheetText(session, url) {
+    const { target } = session;
+    const send = (method, params) => chrome.debugger.sendCommand(target, method, params);
+    session.sheetHeaders = [];
+    try {
+      await send('DOM.enable');
+      await send('CSS.enable');
+      const header = session.sheetHeaders.find((h) => h?.sourceURL === url && !h.isInline && h.origin === 'regular');
+      if (!header || header.length > MAX_ASSET_BYTES) return null;
+      const { text } = (await send('CSS.getStyleSheetText', { styleSheetId: header.styleSheetId })) ?? {};
+      return typeof text === 'string' && text.length > 0 && text.length <= MAX_ASSET_BYTES ? text : null;
+    } catch {
+      return null;
+    } finally {
+      session.sheetHeaders = null;
+      await send('CSS.disable').catch(() => {});
+      await send('DOM.disable').catch(() => {});
+    }
+  }
+
+  /**
+   * Keeps `asset`, read for `urls`, until the page sends the event that
+   * names it, if it fits `budget`: the token for the page to send, and a
+   * stylesheet's text or another asset's size; null when it does not fit.
+   */
+  keepAsset(session, asset, urls, budget) {
     const size = asset.text?.length ?? asset.data.length;
-    if (session.assetUnits + size > ASSET_BUDGET_UNITS) return null;
+    if (session.assetUnits + size > budget) return null;
     session.assetUnits += size;
     session.assetTokens += 1;
     const token = session.assetTokens;
-    const urls = [...new Set([url, response.url ?? url])];
-    for (const each of urls) session.assetUrls.add(each);
-    session.assetBodies.set(token, { asset, size, urls });
+    const unique = [...new Set(urls)];
+    for (const each of unique) session.assetUrls.add(each);
+    session.assetBodies.set(token, { asset, size, urls: unique });
     // Ones the page never sent (it was left) are forgotten after a while,
     // and given back: their budget, and their URLs, for a later page.
     while (session.assetBodies.size > KEPT_ASSET_BODIES) {

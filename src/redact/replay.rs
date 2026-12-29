@@ -1096,6 +1096,9 @@ impl Redactor {
                 Some(self.typed(&text, typed_secret))
             }
             _ if text.is_empty() => Some(text),
+            // An SVG shape's numbers draw it: a run of them read as text
+            // (`229.232 0 0 229.232`) was masked, which broke the drawing.
+            _ if is_geometry(name, &text) => Some(text),
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
             // Nothing a masked element's style names lets anything through.
@@ -1992,6 +1995,66 @@ fn is_javascript_url(url: &str) -> bool {
 }
 
 /// `onclick`, `onload`: code.
+/// SVG attributes that hold only numbers and the letters of path commands
+/// or transforms, by lowercase name.
+const GEOMETRY_ATTRIBUTES: [&str; 8] = [
+    "d",
+    "points",
+    "viewbox",
+    "transform",
+    "gradienttransform",
+    "patterntransform",
+    "stroke-dasharray",
+    "values",
+];
+
+/// Whether `text`, the attribute `name`'s value, is geometry and nothing
+/// else: numbers, separators and path commands (`M`, `c`, `z`, ...), or
+/// transform functions (`matrix(…)`, `rotate(…)`), with no run of 13 digits
+/// or more outside a fraction, which no drawing needs and a card number is.
+/// Anything else in such an attribute gets the text pass, as before.
+fn is_geometry(name: &str, text: &str) -> bool {
+    if !GEOMETRY_ATTRIBUTES.contains(&name) || text.len() > 1 << 20 {
+        return false;
+    }
+    let plain = if name.ends_with("transform") {
+        let mut plain = text.to_string();
+        for function in ["matrix", "translate", "scale", "rotate", "skewX", "skewY"] {
+            plain = plain.replace(function, " ");
+        }
+        std::borrow::Cow::Owned(plain)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let allowed = |c: char| {
+        c.is_ascii_digit()
+            || c.is_ascii_whitespace()
+            || matches!(c, ',' | '.' | '+' | '-' | 'e' | 'E' | '(' | ')' | ';')
+            || "MmLlHhVvCcSsQqTtAaZz".contains(c)
+    };
+    if !plain.chars().all(allowed) {
+        return false;
+    }
+    // The longest run of digits that is not a fraction's.
+    let bytes = plain.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let fraction = start > 0 && bytes[start - 1] == b'.';
+            if !fraction && i - start >= 13 {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 fn is_event_handler(lower: &str) -> bool {
     lower.len() > 2 && lower.starts_with("on") && lower[2..].bytes().all(|b| b.is_ascii_lowercase())
 }
@@ -2010,6 +2073,55 @@ mod tests {
     use super::*;
     use crate::redact::MASK;
     use serde_json::json;
+
+    #[test]
+    fn svg_geometry_is_kept_as_drawn() {
+        // Each of these drew an icon; the first had `[redacted]` put in its
+        // path, and Chrome refused the path ("Expected number").
+        let kept = [
+            (
+                "d",
+                "M512 0C229.232 0 0 229.232 0 512c0 282.784 229.232 512 512 512 282.784 0 512-229.216 512-512C1024 229.232 794.784 0 512 0z",
+            ),
+            (
+                "d",
+                "M19.43 12.98c.04-.32.07-.64.07-.98 0-.34-.03-.66-.07-.98l2.11-1.65z",
+            ),
+            ("d", "M0.70710678118654752 1.4142135623730951L3 4"),
+            ("points", "12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02"),
+            (
+                "transform",
+                "matrix(0.70710678 0.70710678 -0.70710678 0.70710678 12 -4.97) rotate(45 12 12)",
+            ),
+            ("viewBox", "0 0 1024 1024"),
+        ];
+        // Not geometry: as before, the text pass.
+        let redacted = [
+            ("d", "M4111111111111111 0"),
+            ("d", "api_key=Zx81Kq0Pw2SECRET"),
+            ("transform", "token=Zx81Kq0Pw2SECRET"),
+        ];
+        let attributes = |name: &str, value: &str| {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+                {"type": 2, "id": 2, "tagName": "svg", "isSVG": true, "attributes": {}, "childNodes": [
+                    {"type": 2, "id": 3, "tagName": "path", "isSVG": true, "attributes": {name: value}, "childNodes": []}
+                ]}
+            ]}}});
+            let out = r.redact_replay_event(&mut page, snapshot).unwrap();
+            out["data"]["node"]["childNodes"][0]["childNodes"][0]["attributes"][name]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        for (name, value) in kept {
+            assert_eq!(attributes(name, value), value);
+        }
+        for (name, value) in redacted {
+            assert_ne!(attributes(name, value), value, "{name}={value}");
+        }
+    }
 
     impl Redactor {
         /// [`Redactor::redact_css`] as it was before it stopped rebuilding

@@ -2,14 +2,22 @@
 // which says what the page showed (an image, a stylesheet another origin's
 // rules made unreadable, a font it loaded).
 //
-// stepcast never asks a server for anything the page did not: an asset comes
-// only from the body of a response the page received while the debugger was
-// attached (Network.getResponseBody), memory-cache hits included. That makes
-// no request. (Page.getResourceContent is not used: on its first call in a
-// document Chrome loads the document's uncacheable stylesheets again, from
-// the network, with cookies.) What the page loaded before the debugger was
-// attached is not to be had, and without the debugger the replay gets no new
-// assets.
+// An asset comes from the body of the response the page received while the
+// debugger was attached (Network.getResponseBody), memory-cache hits
+// included. That makes no request. (Page.getResourceContent is not used: on
+// its first call in a document Chrome loads the document's uncacheable
+// stylesheets again, from the network, with cookies.)
+//
+// A stylesheet another origin's rules made unreadable (a CDN's, as on most
+// large sites) the debugger has no response for, as the replay is unstyled
+// without it: one loaded before the debugger was attached is read as Chrome
+// parsed it (CSS.getStyleSheetText, in src/recorder.js); without the
+// debugger it is the one exception, which the worker asks for again
+// (fetchStylesheet):
+// a GET of the address the page loaded it from, with no cookies, no
+// referrer and the browser's cache first, read up to MAX_ASSET_BYTES.
+// Nothing else is ever fetched: images and fonts come only from the
+// debugger's responses, so without it the replay has none.
 //
 // An asset larger than MAX_ASSET_BYTES is not read: its size is checked
 // before anything is decoded, and base64 the debugger hands over is passed
@@ -17,7 +25,7 @@
 
 /** The largest asset read, in bytes. content/replay-assets.js and the host have the same limit. */
 export const MAX_ASSET_BYTES = 1024 * 1024;
-/** How long one read from the debugger may take. */
+/** How long one read, from the debugger or the network, may take. */
 export const READ_TIMEOUT_MS = 10_000;
 
 // `url(…)`, quoted or not, escapes included, `@import "…"`, and the strings
@@ -144,5 +152,69 @@ export async function readReplayAsset(request, { body }) {
     return assetOf(kind, { content: response?.body, base64Encoded: response?.base64Encoded });
   } catch {
     return null;
+  }
+}
+
+/** Content types a stylesheet fetched again may have: CSS, or none said. */
+const STYLESHEET_TYPE = /^\s*(text\/css|text\/plain|application\/octet-stream)?\s*(;|$)/i;
+
+/**
+ * The text of the stylesheet at `url`, fetched again, for one the debugger
+ * has no response for: `{text, url}` (the URL a redirect ended at, which its
+ * URLs are relative to), or null when it fails, is not CSS, or is larger
+ * than MAX_ASSET_BYTES (read no further than that). Without cookies or a
+ * referrer, from the browser's cache when it has it.
+ * @param {string} url
+ * @param {{fetch?: typeof fetch}} [options]
+ */
+export async function fetchStylesheet(url, { fetch: get = globalThis.fetch } = {}) {
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    return null;
+  }
+  if ((target.protocol !== 'http:' && target.protocol !== 'https:') || url.length > 4096) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
+  try {
+    const response = await get(target.href, {
+      credentials: 'omit',
+      cache: 'force-cache',
+      redirect: 'follow',
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal,
+    });
+    const type = response.headers.get('content-type') ?? '';
+    const length = Number(response.headers.get('content-length'));
+    if (!response.ok || !STYLESHEET_TYPE.test(type) || length > MAX_ASSET_BYTES || !response.body) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_ASSET_BYTES) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, at);
+      at += chunk.length;
+    }
+    const text = new TextDecoder().decode(bytes);
+    return text.length > 0 ? { text, url: response.url || target.href } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
 }

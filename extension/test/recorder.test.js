@@ -19,10 +19,12 @@ import {
   QUIETED,
   QUIETED_NO_COPIES,
   SHARED_NOT_RECORDED,
+  STYLE_RESERVE_UNITS,
   THROTTLED,
   chromeMajor,
   copiesOffReason,
 } from '../src/recorder.js';
+import { MAX_ASSET_BYTES, fetchStylesheet } from '../src/replay-assets.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
@@ -900,7 +902,7 @@ test("the page's assets for the replay are the bodies of its own responses, by t
   await recorder.stopAll();
 });
 
-test('an asset that would not fit is not read, the page is told when the budget is spent, and without the debugger nothing is read', async () => {
+test('an asset that would not fit is not read, the page is told when the budget is spent, and without the debugger no image or font is read', async () => {
   const recorder = new Recorder(fakeHost());
   await recorder.start(tab());
   const session = recorder.sessions.get(7);
@@ -912,8 +914,14 @@ test('an asset that would not fit is not read, the page is told when the budget 
   assert.equal(fake.calls.filter(([method]) => method === 'Network.getResponseBody').length, 0, 'not read only to be dropped');
   assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/a.css', kind: 'style' }), { token: 1, text: '.a{}' });
   assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/a.css', kind: 'style' }), { text: '.a{}', again: true }, 'read for the next page, not sent again');
-  session.assetUnits = ASSET_BUDGET_UNITS - 50_000;
+  // Images and fonts leave a part of the budget to stylesheets.
+  session.assetUnits = ASSET_BUDGET_UNITS - STYLE_RESERVE_UNITS - 50_000;
   assert.equal(await recorder.replayAsset(7, 0, { url: 'https://app.test/fits.png', kind: 'asset' }), null, 'past what is left');
+  session.assetUnits = ASSET_BUDGET_UNITS - STYLE_RESERVE_UNITS - 10;
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://app.test/fits.png', kind: 'asset' }), { off: true }, 'no more images');
+  respond('css2', ['https://cdn.test/b.css'], { type: 'Stylesheet', size: 10 });
+  fake.chrome.debugger.sendCommand = bodies({ css2: { body: '.b{}', base64Encoded: false } });
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/b.css', kind: 'style' }), { token: 2, text: '.b{}' }, 'stylesheets still');
   session.assetUnits = ASSET_BUDGET_UNITS - 10;
   assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://app.test/fits.png', kind: 'asset' }), { full: true });
   session.assetUnits = 0;
@@ -921,6 +929,101 @@ test('an asset that would not fit is not read, the page is told when the budget 
   assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://app.test/fits.png', kind: 'asset' }), { off: true });
   session.debugger = 'attached';
   await recorder.stopAll();
+});
+
+/** A fetch answering `bodies` by URL, as a CDN would, recording each request. */
+function cdn(bodies, requests) {
+  return async (url, init) => {
+    requests.push([url, init]);
+    const found = bodies[url];
+    if (!found) return new Response('', { status: 404 });
+    const { body, type = 'text/css', url: final = url } = found;
+    const response = new Response(body, { status: 200, headers: { 'content-type': type } });
+    Object.defineProperty(response, 'url', { value: final });
+    return response;
+  };
+}
+
+test('a stylesheet the debugger has no response for is fetched again without cookies; nothing else ever is', async () => {
+  const realFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = cdn(
+    {
+      'https://cdn.test/early.css': { body: '.a{background:url(img/a.png)}', url: 'https://cdn2.test/v2/early.css' },
+      'https://cdn.test/page.html': { body: '<p>', type: 'text/html' },
+    },
+    requests,
+  );
+  try {
+    const recorder = new Recorder(fakeHost());
+    await recorder.start(tab());
+    const session = recorder.sessions.get(7);
+    fake.chrome.debugger.sendCommand = bodies({});
+    // Loaded before the debugger was attached: no response for it.
+    const first = await recorder.replayAsset(7, 0, { url: 'https://cdn.test/early.css', kind: 'style' });
+    assert.deepEqual(first, { token: 1, text: '.a{background:url("https://cdn2.test/v2/img/a.png")}' }, 'made absolute where the redirect ended');
+    const [url, init] = requests.at(-1);
+    assert.equal(url, 'https://cdn.test/early.css');
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.referrerPolicy, 'no-referrer');
+    assert.equal(init.cache, 'force-cache');
+    // Fetched again for the next page's fonts and images, and not sent again.
+    assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/early.css', kind: 'style' }), { text: first.text, again: true });
+    assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/page.html', kind: 'style' }), null, 'not CSS');
+    assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/a.png', kind: 'asset' }), null, 'an image is never fetched');
+    // Without the debugger: stylesheets still come, images and fonts not.
+    session.debugger = 'detached';
+    const fetched = requests.length;
+    assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/a.png', kind: 'asset' }), { off: true });
+    assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/early.css', kind: 'style' }), null, 'sent already, and nothing to read in it');
+    assert.equal(requests.length, fetched, 'neither fetched');
+    session.debugger = 'attached';
+    assert.equal(requests.every(([each]) => each.endsWith('.css') || each.endsWith('.html')), true);
+    await recorder.stopAll();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('with the debugger, a stylesheet loaded before it was attached is read as Chrome parsed it, with no request', async () => {
+  const realFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = cdn({ 'https://cdn.test/early.css': { body: 'fetched{}' } }, requests);
+  try {
+    const recorder = new Recorder(fakeHost());
+    await recorder.start(tab());
+    fake.chrome.debugger.sendCommand = async (target, method, params) => {
+      fake.calls.push([method, params]);
+      if (method === 'CSS.enable') {
+        // Chrome tells of every stylesheet of the page as the domain is enabled.
+        deliver('CSS.styleSheetAdded', { header: { styleSheetId: 's1', sourceURL: 'https://cdn.test/inline', isInline: true, origin: 'regular', length: 3 } });
+        deliver('CSS.styleSheetAdded', { header: { styleSheetId: 's2', sourceURL: 'https://cdn.test/early.css', isInline: false, origin: 'regular', length: 9 } });
+      }
+      if (method === 'CSS.getStyleSheetText') return { text: params.styleSheetId === 's2' ? '.e{top:0}' : 'no' };
+      return {};
+    };
+    const answer = await recorder.replayAsset(7, 0, { url: 'https://cdn.test/early.css', kind: 'style' });
+    assert.deepEqual(answer, { token: 1, text: '.e{top:0}' });
+    assert.equal(requests.length, 0, 'nothing fetched');
+    const methods = fake.calls.map(([method]) => method).filter((method) => /^(CSS|DOM)\./.test(method));
+    assert.deepEqual(methods, ['DOM.enable', 'CSS.enable', 'CSS.getStyleSheetText', 'CSS.disable', 'DOM.disable'], 'the CSS domain is on only while it reads');
+    // Chrome has no such sheet: fetched again.
+    assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/other.css', kind: 'style' }), null);
+    assert.equal(requests.length, 1);
+    await recorder.stopAll();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('a stylesheet fetched again is read no further than the asset limit', async () => {
+  const big = 'a'.repeat(MAX_ASSET_BYTES + 1);
+  const requests = [];
+  assert.equal(await fetchStylesheet('https://cdn.test/big.css', { fetch: cdn({ 'https://cdn.test/big.css': { body: big } }, requests) }), null);
+  assert.equal(await fetchStylesheet('https://cdn.test/plain.css', { fetch: cdn({ 'https://cdn.test/plain.css': { body: 'a{}', type: 'text/plain; charset=utf-8' } }, requests) }).then((r) => r.text), 'a{}');
+  assert.equal(await fetchStylesheet('file:///etc/passwd', { fetch: cdn({}, requests) }), null);
+  assert.equal(await fetchStylesheet('https://cdn.test/gone.css', { fetch: async () => { throw new TypeError('offline'); } }), null);
+  assert.equal(requests.length, 2, 'no request for a file: URL');
 });
 
 test('a revalidated asset is read, a URL sent once is not read again on a later page, and an unsent one is given back', async () => {

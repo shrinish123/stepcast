@@ -588,41 +588,49 @@ What it keeps out:
 Limits:
 
 - The report loads nothing from the network: the images, web fonts and
-  stylesheets the page showed come with the replay, as data. stepcast never
-  asks a server for anything itself: it copies the responses the page
-  received while it recorded with Chrome's debugger (images the page
-  displays, images its CSS shows on elements outside masked parts, web fonts
-  in use, and the `@font-face` rules of stylesheets from other origins such as
-  Google Fonts). What
-  the page had loaded before recording started is not there, so the first
-  page shows empty boxes for those images and its text in another font; the
-  report's Info pane says so. Without the debugger the replay gets none of these. An
-  image whose address holds a secret (a signed URL) is left out. An asset
-  takes at most 1 MB, and a session's at most 8 MB of the replay's 64 MB.
-  Not included either: images loaded by another origin's stylesheet, and SVG
-  sprites in a file of their own (`<use href="icons.svg#…">`). Reports of
-  sessions recorded before this show empty boxes for images.
+  stylesheets the page showed come with the replay, as data. stepcast copies
+  the responses the page received while it recorded with Chrome's debugger
+  (images the page displays, images its CSS shows on elements outside masked
+  parts, web fonts in use, and stylesheets from other origins, such as a
+  CDN's). A stylesheet from another origin that the debugger has no copy of
+  (recording without the debugger, or a page that loaded it before
+  recording started) is the one thing stepcast asks a server for itself: the
+  extension loads it again from the address the page loaded it from, without
+  cookies or a referrer, from the browser's cache when it can, as the replay
+  is unstyled without it. What the page had loaded before recording started
+  is otherwise not there, so the first page shows empty boxes for those
+  images and its text in another font; the report's Info pane says so.
+  Without the debugger the replay gets its stylesheets but no images or web
+  fonts. An image whose address holds a secret (a signed URL) is left out,
+  and so is a stylesheet whose address holds one. An asset takes at most 1
+  MB, and a session's at most 8 MB of the replay's 64 MB, of which images
+  and fonts leave 3 MB to stylesheets. Not included either: images loaded by
+  another origin's stylesheet, and SVG sprites in a file of their own (`<use
+  href="icons.svg#…">`). Reports of sessions recorded before this show empty
+  boxes for images.
 - What comes with the replay is cut to what draws the page. Images keep only
   the parts of their format that draw them: no EXIF, XMP, comments, text,
   thumbnails or colour profiles, so a wide-gamut photo may show its colours a
   little off; an EXIF rotation is written back alone. SVG files keep only
   plain drawing elements. AVIF and ICO images are left out. Web fonts come as
   the page loaded them (they are public files). A stylesheet from another
-  origin, such as a CDN library, keeps only its `@font-face` rules, written
-  out again from their font name, sources, weight, style, stretch, display
-  and unicode range, and only for a font family the page's own CSS uses
-  (in `font-family`, `font` or a custom property). Its other rules are not
-  embedded, so a CDN library's styling is missing from the replay, and so are
-  fonts only those rules use, such as icon fonts (their icons show as blank
-  boxes or letters). A font inside such a stylesheet (a `data:` URL) is kept
-  only if it is one. The page's own stylesheets come with the replay as the
-  page's CSS.
+  origin, such as a CDN's, comes with its rules, without comments, through
+  the same redaction as the page's own CSS (URLs get the URL pass, token
+  shapes and secrets seen before are masked); its `@font-face` rules are
+  written out again from their font name, sources, weight, style, stretch,
+  display and unicode range, and kept only for a font family the page's own
+  CSS or that stylesheet's rules use (in `font-family`, `font` or a custom
+  property). A font inside such a stylesheet (a `data:` URL) is kept only if
+  it is one. The page's own stylesheets come with the replay as the page's
+  CSS.
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
-  scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
-  stylesheets every two seconds, when their number of top-level rules
-  changes; a rule replaced in place, rules inside `@media` blocks, and
-  constructed stylesheets (`adoptedStyleSheets`) changed later are not.
+  scripts insert (CSS-in-JS libraries do), and constructed stylesheets
+  (`adoptedStyleSheets`) adopted or changed later, are picked up by checking
+  the page's stylesheets, and those of the open shadow roots in it, every
+  two seconds, when their number of top-level rules or their first or last
+  rule changes; a rule changed in the middle with as many rules as before,
+  rules changed inside `@media` blocks, and closed shadow roots are not.
 - Frames from other origins, canvases and video content are not recorded.
 - A replay keeps up to 64 MB a session (an hour or so of a busy page), and a
   report embeds up to 32 MB of it compressed; past either, the report says so

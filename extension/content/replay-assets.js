@@ -19,10 +19,12 @@
 //   names counts only if an element outside masked parts of the page shows
 //   it: matches the rule, and its computed style uses the image.
 // The service worker reads each from the response the page received while
-// the debugger was attached (src/replay-assets.js); nothing is ever fetched,
-// from here or from the worker, so stepcast makes no request the page did
-// not. Without the debugger, or once the session's budget is spent, the
-// worker says so, and this stops asking.
+// the debugger was attached (src/replay-assets.js). Nothing is fetched from
+// here; the worker fetches again, without cookies, only a stylesheet the
+// debugger has no response for (without the debugger, or loaded before it
+// was attached). Without the debugger, or once images and fonts have spent
+// their part of the session's budget, the worker says so, and this stops
+// asking for them; once the whole budget is spent, for anything.
 // Each asset goes out as an rrweb custom event, `stepcast-asset`, among the
 // page's other events. The host checks it (src/redact/replay/asset.rs) and
 // the report's player puts it where the page used it (templates/replay.js).
@@ -57,6 +59,8 @@
   const MAX_ASSET_BYTES = 1024 * 1024;
   /** The most bytes of assets one document sends. */
   const DOCUMENT_BUDGET_BYTES = 6 * 1024 * 1024;
+  /** The part of it images and fonts leave to stylesheets, as the worker's STYLE_RESERVE_UNITS. */
+  const STYLE_RESERVE_BYTES = 2 * 1024 * 1024;
   /** Assets asked for at once; the worker reads one at a time. */
   const MAX_READS = 2;
   /** An image of at most this many pixels is a tracking pixel, of no use to the replay. */
@@ -307,6 +311,8 @@
     let active = 0;
     let spent = 0;
     let stopped = false;
+    /** Whether images and fonts are no longer asked for (stylesheets still are). */
+    let assetsOff = false;
     /** The <link> elements whose stylesheets are asked for, by URL. */
     const links = new Map();
 
@@ -410,7 +416,7 @@
 
     /** Asks for `url`, once. */
     function want(url, kind) {
-      if (stopped || typeof url !== 'string' || !/^https?:\/\//i.test(url) || seen.has(url)) return;
+      if (stopped || (assetsOff && kind !== 'style') || typeof url !== 'string' || !/^https?:\/\//i.test(url) || seen.has(url)) return;
       seen.add(url);
       queue.push({ url, kind });
       pump();
@@ -439,9 +445,15 @@
         // The worker is gone, or could not read it.
       }
       if (stopped) return;
-      if (asset?.off || asset?.full) {
-        // Nothing can be read without the debugger, or past the budget: no more asking.
+      if (asset?.full) {
+        // Past the budget: no more asking.
         stop();
+        return;
+      }
+      if (asset?.off) {
+        // No image or font can be read without the debugger, or past their part of the budget.
+        assetsOff = true;
+        for (let i = queue.length - 1; i >= 0; i -= 1) if (queue[i].kind !== 'style') queue.splice(i, 1);
         return;
       }
       // The worker keeps what it read, and the event names it by a token.
@@ -451,7 +463,7 @@
         const text = asset.text;
         // One the host has already is only read for what it names.
         if (!asset.again) {
-          if (asset.token === undefined || !spend(text.length)) return;
+          if (asset.token === undefined || !spend(text.length, kind)) return;
           send({ url, type: 'text/css', token: asset.token });
         }
         const link = links.get(url);
@@ -459,12 +471,13 @@
         return;
       }
       const size = Number(asset?.size);
-      if (asset?.token === undefined || !(size > 0) || size > MAX_ASSET_BYTES || !spend(size)) return;
+      if (asset?.token === undefined || !(size > 0) || size > MAX_ASSET_BYTES || !spend(size, kind)) return;
       send({ url, type: '', token: asset.token });
     }
 
-    function spend(bytes) {
-      if (spent + bytes > DOCUMENT_BUDGET_BYTES) return false;
+    function spend(bytes, kind) {
+      const budget = kind === 'style' ? DOCUMENT_BUDGET_BYTES : DOCUMENT_BUDGET_BYTES - STYLE_RESERVE_BYTES;
+      if (spent + bytes > budget) return false;
       spent += bytes;
       return true;
     }

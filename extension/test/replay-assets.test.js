@@ -159,16 +159,58 @@ test('what the worker cannot read is not sent, and nothing is drawn or fetched i
   assert.deepEqual(c.emitted, []);
 });
 
-test('without the debugger the worker says so, and the collector stops asking', async () => {
-  const c = collector({ answers: { 'https://app.test/a.png': { off: true } } });
+test('without the debugger the worker says so, and the collector stops asking for images and fonts, not stylesheets', async () => {
+  const c = collector({
+    answers: { 'https://app.test/a.png': { off: true }, 'https://cdn.test/a.css': { token: 1, text: '.a{color:red}' } },
+  });
+  const unreadable = {
+    get cssRules() {
+      throw new Error('SecurityError');
+    },
+  };
   c.nodes.set(2, loadedImage('https://app.test/a.png'));
   c.nodes.set(3, loadedImage('https://app.test/b.png'));
+  c.nodes.set(4, element('link', { sheet: unreadable }));
   c.assets.scan(snapshot({ type: 2, id: 2, tagName: 'img', attributes: { src: 'https://app.test/a.png' } }));
   await settle();
-  c.assets.scan(snapshot({ type: 2, id: 3, tagName: 'img', attributes: { src: 'https://app.test/b.png' } }));
+  c.assets.scan(
+    snapshot(
+      { type: 2, id: 3, tagName: 'img', attributes: { src: 'https://app.test/b.png' } },
+      { type: 2, id: 4, tagName: 'link', attributes: { rel: 'stylesheet', href: 'https://cdn.test/a.css' } },
+    ),
+  );
   await settle();
-  assert.deepEqual(c.requests, [['https://app.test/a.png', 'asset']]);
-  assert.deepEqual(c.emitted, []);
+  assert.deepEqual(c.requests, [
+    ['https://app.test/a.png', 'asset'],
+    ['https://cdn.test/a.css', 'style'],
+  ]);
+  assert.deepEqual(payloads(c.emitted), [[5, 'stepcast-asset', { url: 'https://cdn.test/a.css', type: 'text/css', token: 1 }]]);
+});
+
+test('images leave a part of the document budget to stylesheets', async () => {
+  const big = 1024 * 1024 - 1;
+  const answers = {};
+  const unreadable = {
+    get cssRules() {
+      throw new Error('SecurityError');
+    },
+  };
+  for (let i = 0; i < 6; i += 1) answers[`https://app.test/${i}.png`] = { token: i + 1, size: big };
+  answers['https://cdn.test/a.css'] = { token: 9, text: 'a'.repeat(big) };
+  const c = collector({ answers });
+  const children = [];
+  for (let i = 0; i < 6; i += 1) {
+    c.nodes.set(10 + i, loadedImage(`https://app.test/${i}.png`));
+    children.push({ type: 2, id: 10 + i, tagName: 'img', attributes: { src: `https://app.test/${i}.png` } });
+  }
+  c.nodes.set(2, element('link', { sheet: unreadable }));
+  children.push({ type: 2, id: 2, tagName: 'link', attributes: { rel: 'stylesheet', href: 'https://cdn.test/a.css' } });
+  c.assets.scan(snapshot(...children));
+  await settle();
+  await settle();
+  const sent = payloads(c.emitted).map(([, , payload]) => payload.url);
+  assert.equal(sent.filter((url) => url.endsWith('.png')).length, 4, 'images stop at 4 MB of 6');
+  assert.ok(sent.includes('https://cdn.test/a.css'), 'the stylesheet still fits');
 });
 
 test("another origin's stylesheet is read, its URLs made absolute, and the fonts the page uses come after it", async () => {
