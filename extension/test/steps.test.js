@@ -76,6 +76,8 @@ class FakeElement {
     this.isContentEditable = false;
     this.innerText = text;
     this.textContent = text;
+    this.children = [];
+    if (parent instanceof FakeElement) parent.children.push(this);
     Object.defineProperties(this, Object.getOwnPropertyDescriptors(props));
     if (this.type === undefined && ['INPUT', 'BUTTON'].includes(this.tagName)) {
       this.type = (attrs.type ?? (this.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase();
@@ -97,6 +99,14 @@ class FakeElement {
   closest(selector) {
     for (let el = this; el; el = el.parentElement) if (el.matches(selector)) return el;
     return null;
+  }
+
+  querySelectorAll(selector) {
+    return this.children.flatMap((child) => [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
   }
 
   getRootNode() {
@@ -1815,4 +1825,151 @@ test('focus a script moves (no sourceCapabilities) right after the person\'s Tab
     page.fire('submit', form);
     assert.equal(stepsSent(page).some(([kind]) => kind === 'input'), recorded, name);
   }
+});
+
+/** The names of the steps `page` sent. */
+const names = (page) => page.sent.map((step) => step.element.name);
+const el = (tag, options) => new FakeElement(tag, options);
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+/** A filter as Flipkart draws it: a label around a checkbox and its text. */
+function filter() {
+  const label = el('label', { text: '4★ & above' });
+  const box = el('input', { parent: label, attrs: { type: 'checkbox' }, props: { labels: [label], value: 'on' } });
+  label.control = box;
+  const caption = el('div', { parent: label, text: '4★ & above' });
+  return { label, box, caption };
+}
+
+test('a label click the page cancels is a step of its own, told as its control\'s', async () => {
+  const page = loadPage();
+  const { caption } = filter();
+  const event = { defaultPrevented: false };
+  page.fire('click', caption, event);
+  assert.deepEqual(page.sent, []);
+  await tick();
+  assert.equal(page.sent.length, 1);
+  assert.equal(page.sent[0].kind, 'click');
+  assert.equal(page.sent[0].element.role, 'checkbox');
+  assert.equal(page.sent[0].element.name, '4★ & above');
+});
+
+test('a label click and the click it passes on are one step', async () => {
+  const page = loadPage();
+  const { caption, box } = filter();
+  page.fire('click', caption);
+  page.fire('click', box);
+  page.fire('change', box);
+  await tick();
+  assert.equal(page.sent.length, 1);
+  assert.equal(page.sent[0].element.name, '4★ & above');
+});
+
+test('a cancelled label click is sent before the page change it made, and as the page goes away', () => {
+  const page = loadPage({ navigation: Object.assign(eventTarget(), { currentEntry: { key: 'k', index: 1 } }) });
+  const { caption } = filter();
+  page.fire('click', caption, { defaultPrevented: true });
+  page.context.navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  assert.deepEqual(page.sent.map((m) => m.stepcast), ['step', 'page']);
+  page.fire('click', filter().caption, { defaultPrevented: true });
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.equal(page.sent.filter((m) => m.stepcast === 'step').length, 2);
+});
+
+test('a label click on a disabled control or a text field is no step', async () => {
+  const page = loadPage();
+  const { caption, box } = filter();
+  box.disabled = true;
+  page.fire('click', caption);
+  const label = el('label', { text: 'Email' });
+  label.control = el('input', { attrs: { type: 'email' }, props: { labels: [label], value: 'me@example.com' } });
+  page.fire('click', label);
+  await tick();
+  assert.deepEqual(page.sent, []);
+});
+
+test('an image link is named by its image, a large card too', () => {
+  const page = loadPage();
+  const link = el('a', { attrs: { href: '/p' } });
+  el('img', { parent: link, attrs: { alt: 'Sony WH-CH520 headphones' } });
+  page.fire('click', link);
+  const card = el('a', { attrs: { href: '/p' }, text: 'x'.repeat(2000) });
+  el('img', { parent: card, attrs: { alt: 'boAt Rockerz' } });
+  page.fire('click', card);
+  assert.deepEqual(names(page), ['Sony WH-CH520 headphones', 'boAt Rockerz']);
+});
+
+test('an icon button is named by its svg title or aria-label, clicked on the icon or the button', () => {
+  const page = loadPage();
+  const button = el('button', { attrs: { type: 'button' } });
+  const svg = el('svg', { parent: button });
+  el('title', { parent: svg, text: 'Add to wishlist' });
+  page.fire('click', el('path', { parent: svg }));
+  const labelled = el('button', { attrs: { type: 'button' } });
+  el('svg', { parent: labelled, attrs: { 'aria-label': 'Close' } });
+  page.fire('click', labelled);
+  const bare = el('div');
+  const loose = el('svg', { parent: bare });
+  el('title', { parent: loose, text: 'Share' });
+  page.fire('click', el('path', { parent: loose }));
+  assert.deepEqual(names(page), ['Add to wishlist', 'Close', 'Share']);
+});
+
+test('an unnamed submit button of a search form is called Search, however the form says it searches', () => {
+  const page = loadPage();
+  const forms = [
+    el('form', { attrs: { role: 'search' } }),
+    el('form', { attrs: { action: '/search' } }),
+    el('form'),
+  ];
+  el('input', { parent: forms[2], attrs: { type: 'text', name: 'q' } });
+  for (const form of forms) page.fire('click', el('button', { parent: form }));
+  assert.deepEqual(names(page), ['Search', 'Search', 'Search']);
+});
+
+test('an unnamed button is told apart by its form or landmark', () => {
+  const page = loadPage();
+  const form = el('form', { attrs: { name: 'checkout' } });
+  page.fire('click', el('button', { parent: form }));
+  const nav = el('nav', { attrs: { 'aria-label': 'Main' } });
+  page.fire('click', el('button', { parent: nav, attrs: { type: 'button' } }));
+  const footer = el('footer');
+  page.fire('click', el('a', { parent: footer, attrs: { href: '/' } }));
+  assert.deepEqual(names(page), ['submit button in form checkout', 'unnamed in Main (navigation)', 'unnamed in footer']);
+});
+
+test('a small element with no role is named by its own words, never by digits or a large text', () => {
+  const page = loadPage();
+  page.fire('click', el('div', { text: 'Add to compare' }));
+  // A keypad or code box drawn in divs.
+  page.fire('click', el('div', { text: '4' }));
+  page.fire('click', el('div', { text: '1234' }));
+  page.fire('click', el('div', { text: 'word '.repeat(40) }));
+  assert.deepEqual(names(page), ['Add to compare', '', '', '']);
+});
+
+test('a name from content never holds what a field in it holds', () => {
+  const page = loadPage();
+  const typed = 'hunter2 typed';
+  const chip = el('div', {
+    attrs: { onclick: '' },
+    text: `Note ${typed}`,
+    props: {
+      get childNodes() {
+        return [{ nodeType: 3, textContent: 'Note ' }, this.children[0]];
+      },
+    },
+  });
+  el('textarea', { parent: chip, text: typed, props: { value: typed } });
+  page.fire('click', chip);
+  const field = el('input', { attrs: { type: 'text', name: 'q' }, props: { value: typed, previousElementSibling: el('div', { text: typed }) } });
+  page.fire('change', field);
+  assert.deepEqual(names(page), ['Note', 'q']);
+});
+
+test('a checkbox with no label is named by the text beside it', () => {
+  const page = loadPage();
+  const box = el('input', { attrs: { type: 'checkbox' }, props: { nextElementSibling: el('span', { text: 'In stock only' }) } });
+  page.fire('click', box);
+  assert.deepEqual(names(page), ['In stock only']);
 });

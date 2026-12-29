@@ -71,7 +71,7 @@
     attr: (el, name) => el.getAttribute?.(name) ?? '',
     clip: (text, max = 80) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max),
     inputType: (el) => (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(el.tagName) && typeof el.type === 'string' ? el.type.toLowerCase() : ''),
-    accessibleName: () => '',
+    stepName: () => '',
     editingHost(el) {
       if (!el?.isContentEditable) return null;
       let host = el;
@@ -89,7 +89,7 @@
     noteAdded: () => {},
   };
   const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
-  const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
+  const { attr, clip, inputType, stepName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
 
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
@@ -141,7 +141,7 @@
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
-      name: accessibleName(el),
+      name: stepName(el),
       ...(masked ? { testid: '', testidAttr: '' } : testId(el)),
       id: masked ? '' : attr(el, 'id'),
       inputType: inputType(el),
@@ -215,6 +215,7 @@
     const from = event.from?.index;
     const report = { stepcast: 'page', document: false, t: Date.now(), how, url: location.href, ...entry(), from: Number.isInteger(from) ? from : undefined };
     if (typingPending()) report.typing = true;
+    flushCancelledLabelClick();
     post(report);
   }
 
@@ -249,10 +250,56 @@
    */
   let leaving = false;
 
-  function send(kind, el, value, t, url = location.href) {
-    const step = { stepcast: 'step', kind, element: describe(el), url, t, value };
+  function stepOf(kind, el, value, t, url = location.href) {
+    return { stepcast: 'step', kind, element: describe(el), url, t, value };
+  }
+
+  function send(kind, el, value, t, url) {
+    post(marked(stepOf(kind, el, value, t, url)));
+  }
+
+  /** `step`, saying so if its page is being left. */
+  function marked(step) {
     if (leaving) step.leaving = true;
-    post(step);
+    return step;
+  }
+
+  /**
+   * A click on a label, held while the page's handlers run. The label passes
+   * the click on to its control, and that click is the step; a page that
+   * cancels it (a filter drawn as a label around a checkbox) does not get
+   * one, and then the label's click is the step, told as its control's.
+   */
+  let labelClick = null;
+
+  function holdLabelClick(event, label) {
+    flushEdit();
+    // Described now, before the page redraws it.
+    const step = stepOf('click', label.control, undefined, Date.now());
+    const held = { step, event, control: label.control };
+    held.timer = setTimeout(flushLabelClick, 0);
+    labelClick = held;
+  }
+
+  /** Forgets the held label click: its control got the click. */
+  function dropLabelClick() {
+    clearTimeout(labelClick?.timer);
+    labelClick = null;
+  }
+
+  function flushLabelClick() {
+    if (!labelClick) return;
+    const { step } = labelClick;
+    dropLabelClick();
+    post(marked(step));
+  }
+
+  /**
+   * Sends the held label click ahead of what the page did with it, once the
+   * page has cancelled it; until then its control's click may still come.
+   */
+  function flushCancelledLabelClick() {
+    if (labelClick?.event.defaultPrevented) flushLabelClick();
   }
 
   /**
@@ -296,6 +343,7 @@
    * Typing that came first is reported first.
    */
   function report(kind, el, value, t = Date.now(), url = location.href) {
+    flushCancelledLabelClick();
     flushEdit();
     send(kind, el, value, t, url);
   }
@@ -583,6 +631,7 @@
 
   /** Typing not yet reported, in an editor or a field. */
   function flushTyping({ leaving: away = false } = {}) {
+    flushLabelClick();
     flushEdit();
     flushField({ leaving: away });
   }
@@ -654,8 +703,15 @@
     if (!target) return;
     // The path goes through open shadow roots, where closest() stops.
     const el = event.composedPath().find((node) => node instanceof Element && node.matches(ACTIONABLE)) ?? target;
-    // A label passes the click on to its control, and that click is the step.
-    if (el.tagName === 'LABEL' && el.control) return;
+    // A label passes the click on to its control, and that click is the step;
+    // the label's own is one only if that never comes (see holdLabelClick).
+    // A click into a text field is none either way.
+    if (el.tagName === 'LABEL' && el.control) {
+      flushLabelClick();
+      if (!el.control.disabled && !el.control.matches(TEXT_INPUT)) holdLabelClick(event, el);
+      return;
+    }
+    if (labelClick && event.composedPath().includes(labelClick.control)) dropLabelClick();
     // Clicking into a text field is not a step; typing into it is.
     if (el.matches(TEXT_INPUT) || el.matches(TEXT_ROLE) || target.isContentEditable || el.isContentEditable) return;
     report('click', el);
@@ -830,6 +886,7 @@
   function stop() {
     clearTimeout(edit?.timer);
     edit = null;
+    dropLabelClick();
     focused = null;
     controller?.abort();
     controller = null;
