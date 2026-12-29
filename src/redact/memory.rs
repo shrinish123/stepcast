@@ -53,6 +53,9 @@ const MAX_ENTRIES: usize = 1024;
 /// At most this many values are kept apart for the passes that mask more
 /// than the ordinary rules ([`SecretMemory::remember_added`]).
 const MAX_ADDED: usize = 1024;
+/// Values remembered from WebSocket messages, apart from the others
+/// ([`SecretMemory::remember_from_frames`]).
+const MAX_FROM_FRAMES: usize = 1024;
 /// Longer values are not remembered. Large JSON Web Tokens are still found by shape.
 const MAX_VALUE_LEN: usize = 4096;
 /// How many new values wait in the small tier before a batch moves to the large one.
@@ -131,6 +134,12 @@ pub struct SecretMemory {
     /// The values of `known` that only `added` holds: the ordinary rules
     /// remember one of them as they would a new value.
     added_only: HashSet<String>,
+    /// Values only WebSocket messages gave, oldest first, with a budget of
+    /// their own ([`SecretMemory::remember_from_frames`]): a chatty socket
+    /// never pushes out a value the rest of the session gave.
+    frames: Tier,
+    /// The values of `known` that only `frames` holds.
+    frames_only: HashSet<String>,
     /// Where in a text a value of either tier could end.
     filter: EndFilter,
     /// The stretches of the last text the automatons read, kept for reuse.
@@ -150,10 +159,20 @@ impl Default for SecretMemory {
             recent: Tier::new(DIRECT_SEARCH_WORK),
             added: Tier::new(DIRECT_SEARCH_WORK),
             added_only: HashSet::new(),
+            frames: Tier::new(DIRECT_SEARCH_WORK),
+            frames_only: HashSet::new(),
             filter: EndFilter::default(),
             stretches: Vec::new(),
         }
     }
+}
+
+/// Which values a search finds: all but those only WebSocket messages
+/// gave, or those only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tiers {
+    Ordinary,
+    Frames,
 }
 
 /// The last [`GRAM`] bytes of every value of both tiers, hashed into a bit
@@ -168,7 +187,7 @@ struct EndFilter {
     /// A value shorter than [`GRAM`] bytes is remembered: it could end anywhere.
     everywhere: bool,
     /// The tiers' versions the bits were set from.
-    versions: (u64, u64, u64),
+    versions: (u64, u64, u64, u64),
     /// Read every text whole, as before the filter, to compare with.
     #[cfg(test)]
     off: bool,
@@ -176,18 +195,25 @@ struct EndFilter {
 
 impl EndFilter {
     /// Sets the bits from the values of both tiers, if they changed since.
-    fn update(&mut self, settled: &Tier, recent: &Tier, added: &Tier) {
-        if self.versions == (settled.version, recent.version, added.version) {
+    fn update(&mut self, settled: &Tier, recent: &Tier, added: &Tier, frames: &Tier) {
+        let versions = (settled.version, recent.version, added.version, frames.version);
+        if self.versions == versions {
             return;
         }
-        self.versions = (settled.version, recent.version, added.version);
+        self.versions = versions;
         self.everywhere = false;
         if self.bits.is_empty() {
             self.bits = vec![0; 1 << (FILTER_BITS - 6)];
         } else {
             self.bits.fill(0);
         }
-        for value in settled.values.iter().chain(&recent.values).chain(&added.values) {
+        for value in settled
+            .values
+            .iter()
+            .chain(&recent.values)
+            .chain(&added.values)
+            .chain(&frames.values)
+        {
             let bytes = value.as_bytes();
             if bytes.len() < GRAM {
                 self.everywhere = true;
@@ -414,6 +440,9 @@ impl SecretMemory {
         if self.added_only.remove(value) {
             self.added.values.retain(|added| added != value);
             self.added.invalidate();
+        } else if self.frames_only.remove(value) {
+            self.frames.values.retain(|kept| kept != value);
+            self.frames.invalidate();
         } else if !self.known.insert(value.to_string()) {
             return false;
         }
@@ -455,19 +484,21 @@ impl SecretMemory {
     /// The tiers' choice between a direct search and the automaton, which
     /// every search moves on: a second reading puts it back, so the first
     /// readings after it choose as they always did.
-    pub(super) fn search_state(&self) -> [(bool, usize); 3] {
+    pub(super) fn search_state(&self) -> [(bool, usize); 4] {
         [
             (self.settled.built, self.settled.direct_search_left),
             (self.recent.built, self.recent.direct_search_left),
             (self.added.built, self.added.direct_search_left),
+            (self.frames.built, self.frames.direct_search_left),
         ]
     }
 
-    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 3]) {
+    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 4]) {
         [
             (self.settled.built, self.settled.direct_search_left),
             (self.recent.built, self.recent.direct_search_left),
             (self.added.built, self.added.direct_search_left),
+            (self.frames.built, self.frames.direct_search_left),
         ] = state;
     }
 
@@ -476,8 +507,11 @@ impl SecretMemory {
         self.generation
     }
 
+    /// Whether `value` is remembered, but from WebSocket messages only:
+    /// the rules decide as they would without the messages.
     pub fn contains(&self, value: &str) -> bool {
-        self.known.contains(value.trim())
+        let value = value.trim();
+        self.known.contains(value) && !self.frames_only.contains(value)
     }
 
     /// Remembers `value` as [`SecretMemory::remember`] does, for a pass
@@ -486,10 +520,17 @@ impl SecretMemory {
     /// remember are kept, and forgotten, exactly as without it.
     pub fn remember_added(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if self.frozen || self.known.contains(value) || !worth_remembering(value, recall) {
+        if self.frozen || !worth_remembering(value, recall) {
             return false;
         }
-        self.known.insert(value.to_string());
+        // Known only from WebSocket messages: moved here, as without them,
+        // so their tier's turnover never forgets it.
+        if self.frames_only.remove(value) {
+            self.frames.values.retain(|kept| kept != value);
+            self.frames.invalidate();
+        } else if !self.known.insert(value.to_string()) {
+            return false;
+        }
         self.added_only.insert(value.to_string());
         self.generation += 1;
         self.added.push(value.to_string());
@@ -502,11 +543,50 @@ impl SecretMemory {
         true
     }
 
+    /// Remembers `value`, a secret found in a WebSocket message, as
+    /// [`SecretMemory::remember`] does, but apart, with its own budget of
+    /// [`MAX_FROM_FRAMES`] values: a socket that sends a new token every
+    /// tick forgets its own older ones, never a value the rest of the
+    /// session gave (which main, without messages, keeps).
+    pub fn remember_from_frames(&mut self, value: &str, recall: Recall) -> bool {
+        let value = value.trim();
+        if self.frozen || self.known.contains(value) || !worth_remembering(value, recall) {
+            return false;
+        }
+        self.known.insert(value.to_string());
+        self.frames_only.insert(value.to_string());
+        self.generation += 1;
+        self.frames.push(value.to_string());
+        while self.frames.values.len() > MAX_FROM_FRAMES {
+            if let Some(oldest) = self.frames.values.pop_front() {
+                self.frames_only.remove(&oldest);
+                self.known.remove(&oldest);
+            }
+        }
+        true
+    }
+
     /// Replaces every remembered value in `text` with `mask`
     /// ([`SecretMemory::spans_in`]). Returns the new text, `None` when nothing
     /// was replaced, and how many masks were put in.
     pub fn mask_in(&mut self, text: &str, mask: &str) -> (Option<String>, usize) {
         let spans = self.spans(text, false);
+        Self::masked(text, mask, spans)
+    }
+
+    /// Where the values only WebSocket messages gave occur in `text`,
+    /// overlapping ones as one. The readings of the rules never see them
+    /// ([`SecretMemory::spans_in`] leaves them out), so they read every text
+    /// as they would without the messages; they are masked over what the
+    /// rules made of an event, after ([`super::Redactor::redact_cdp_event`]).
+    pub fn frames_spans_in(&mut self, text: &str) -> Vec<Range<usize>> {
+        if self.frames.values.is_empty() {
+            return Vec::new();
+        }
+        self.spans_of(text, true, Tiers::Frames)
+    }
+
+    fn masked(text: &str, mask: &str, spans: Vec<Range<usize>>) -> (Option<String>, usize) {
         if spans.is_empty() {
             return (None, 0);
         }
@@ -529,6 +609,10 @@ impl SecretMemory {
     }
 
     fn spans(&mut self, text: &str, merge: bool) -> Vec<Range<usize>> {
+        self.spans_of(text, merge, Tiers::Ordinary)
+    }
+
+    fn spans_of(&mut self, text: &str, merge: bool, tiers: Tiers) -> Vec<Range<usize>> {
         if self.known.is_empty() {
             return Vec::new();
         }
@@ -537,15 +621,27 @@ impl SecretMemory {
             .saturating_mul(BUDGET_PER_BYTE)
             .saturating_add(BUDGET_BASE);
         let mut found = Found::default();
-        self.filter.update(&self.settled, &self.recent, &self.added);
+        self.filter
+            .update(&self.settled, &self.recent, &self.added, &self.frames);
         let mut stretches = std::mem::take(&mut self.stretches);
         self.filter.stretches(text.as_bytes(), &mut stretches);
-        self.settled.search(text, &stretches, &mut budget, &mut found);
-        self.recent.search(text, &stretches, &mut budget, &mut found);
-        self.added.search(text, &stretches, &mut budget, &mut found);
+        if tiers != Tiers::Frames {
+            self.settled.search(text, &stretches, &mut budget, &mut found);
+            self.recent.search(text, &stretches, &mut budget, &mut found);
+            self.added.search(text, &stretches, &mut budget, &mut found);
+        }
+        if tiers != Tiers::Ordinary {
+            self.frames.search(text, &stretches, &mut budget, &mut found);
+        }
         self.stretches = stretches;
         if found.exhausted {
-            self.find_whole_runs(text, &mut found.spans);
+            let mut runs = Vec::new();
+            self.find_whole_runs(text, &mut runs);
+            // Each run's value is of one tier or another.
+            found.spans.extend(runs.into_iter().filter(|span| match tiers {
+                Tiers::Ordinary => !self.frames_only.contains(&text[span.clone()]),
+                Tiers::Frames => self.frames_only.contains(&text[span.clone()]),
+            }));
         }
         let mut found = found.spans;
         // Leftmost first, and the longest of those that start at the same place.
@@ -584,10 +680,10 @@ impl SecretMemory {
             }
             let Some(start) = run_start.take() else { continue };
             let run = text[start..i].trim_end_matches(['.', ':', '!', '?']);
-            if self.contains(run) {
+            if self.known.contains(run) {
                 found.push(start..start + run.len());
             } else if let Some((key, value)) = run.split_once('=')
-                && self.contains(value)
+                && self.known.contains(value)
             {
                 let value_start = start + key.len() + 1;
                 found.push(value_start..value_start + value.len());

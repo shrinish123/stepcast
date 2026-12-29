@@ -15,7 +15,7 @@ use crate::paths::Paths;
 use crate::protocol::FailedSession;
 use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
-use crate::report::model::{DETAILED_REQUESTS, MAX_TEXT as MAX_BODY_CHARS};
+use crate::report::model::{DETAILED_REQUESTS, MAX_MESSAGES, MAX_TEXT as MAX_BODY_CHARS};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
@@ -420,7 +420,13 @@ impl Tools {
                 loaded.recording.requests.len()
             )
         })?;
-        Ok(Output::Json(view::request_detail(&loaded, index, request)))
+        let message_offset = args.number("message_offset", usize::MAX)?.unwrap_or(0);
+        Ok(Output::Json(view::request_detail_from(
+            &loaded,
+            index,
+            request,
+            message_offset,
+        )))
     }
 
     fn get_console(&self, args: &Args<'_>) -> ToolResult {
@@ -1029,13 +1035,20 @@ pub fn definitions() -> Vec<ToolDef> {
                  {DETAILED_REQUESTS} other requests; details_kept is false for the rest. To keep \
                  the result small, header values are cut at 1,000 bytes, and headers that do not \
                  fit are left out and counted in request_headers_cut and response_headers_cut; \
-                 export_har has them all. Response bodies are not recorded. {UNTRUSTED_NOTE}",
+                 export_har has them all. For a WebSocket (type WebSocket), messages lists the \
+                 messages sent and received, redacted as request bodies are, in order: direction \
+                 (send, receive or error), t_ms, opcode (1 text, 2 binary, whose bytes are not \
+                 recorded), size and data, cut at 2,000 bytes; as many as fit, from message_offset \
+                 on, with messages_next_offset where the next page starts. A recording keeps the \
+                 first {MAX_MESSAGES} messages of a socket; messages_left_out counts the rest. \
+                 Response bodies are not recorded. {UNTRUSTED_NOTE}",
                 MAX_BODY_CHARS
             ),
             input_schema: object(
                 json!({
                     "session": session_arg(),
                     "index": {"type": "integer", "minimum": 0, "description": "The request's index from get_network."},
+                    "message_offset": {"type": "integer", "minimum": 0, "description": "A WebSocket's first message to list (default 0): messages_next_offset of the result before."},
                 }),
                 &["index"],
             ),
@@ -1054,6 +1067,10 @@ pub fn definitions() -> Vec<ToolDef> {
                     "response_headers_cut": {"type": "integer", "description": "Response headers left out of this result to keep it small; export_har has them."},
                     "header_values_cut": {"type": "integer", "description": "Header values cut short in this result; export_har has them in full."},
                     "request_body": {"type": ["string", "null"]},
+                    "messages": {"type": "array", "description": "A WebSocket's messages: index, t_ms, direction, opcode, size, data, data_cut."},
+                    "messages_total": {"type": "integer"},
+                    "messages_next_offset": {"type": ["integer", "null"]},
+                    "messages_left_out": {"type": "integer", "description": "Messages of the socket not recorded, past the recording's limits."},
                     "note": {"type": "string"},
                 }),
                 &[
