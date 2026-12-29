@@ -129,6 +129,12 @@ function tabName(tab) {
   return `“${title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1)}…` : title}”`;
 }
 
+/** Tabs the recording's tabs opened that it could not take, said after the rest. */
+function skippedText(tabs) {
+  const skipped = Math.max(0, ...tabs.map((tab) => tab.skipped ?? 0));
+  return skipped > 0 ? `; ${skipped} ${skipped === 1 ? 'tab it opened was' : 'tabs it opened were'} not recorded` : '';
+}
+
 function recordingText(tabs = []) {
   if (tabs.length === 0) return 'Recording';
   if (tabs.length === 1) {
@@ -137,10 +143,10 @@ function recordingText(tabs = []) {
     const without = tab.debugger === false ? ', without the debugger (no request bodies)' : '';
     const shown = tab.redact === false ? ', secrets not hidden' : '';
     const video = tab.video ? ' with video' : tab.videoFailure ? `, no video (it ${tab.videoFailure})` : '';
-    return `Recording ${tabName(tab)}${video}${shown}${without}`;
+    return `Recording ${tabName(tab)}${video}${shown}${without}${skippedText(tabs)}`;
   }
   const shown = tabs.some((tab) => tab.redact === false) ? ', secrets not hidden' : '';
-  return `Recording ${tabs.length} tabs${shown}: ${tabs.map(tabName).join(', ')}`;
+  return `Recording ${tabs.length} tabs${shown}: ${tabs.map(tabName).join(', ')}${skippedText(tabs)}`;
 }
 
 function stateText(state) {
@@ -236,7 +242,10 @@ startButton.addEventListener('click', () =>
 addButton.addEventListener('click', () =>
   press(
     async () => (activeTabId === null ? { ok: false, error: 'no active tab' } : ask({ popup: 'add', tabId: activeTabId })),
-    (reply) => (reply.ok ? 'Added this tab' : `Could not add this tab: ${reply.error}`),
+    (reply) =>
+      reply.ok
+        ? `Added this tab${reply.redact === false ? ', with secrets not hidden, as in the rest of this recording' : ''}`
+        : `Could not add this tab: ${reply.error}`,
   ),
 );
 

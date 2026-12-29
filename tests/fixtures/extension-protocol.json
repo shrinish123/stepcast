@@ -73,7 +73,8 @@
       "url": "https://auth.test/authorize", "value": null
     },
     { "type": "cdp", "session": "2026-12-24T09-30-00-123-t42:2", "t": 1766568603630.5, "method": "Page.loadEventFired", "params": { "timestamp": 1300.5 } },
-    { "type": "tab-close", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603700.5, "tab": 2, "reason": "target_closed" },
+    { "type": "tab-close", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603700.5, "tab": 2, "reason": "target_closed", "title": "Signed in" },
+    { "type": "tab-skipped", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603710.5, "url": "https://auth.test/silent", "reason": "it closed, or could not be recorded, before it could join" },
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [

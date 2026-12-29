@@ -237,8 +237,9 @@ export async function onPopupMessage(message) {
       try {
         const mismatch = await whyNotRecord(false);
         if (mismatch) throw new Error(mismatch);
-        await recorder.addTab(message.tabId);
-        return { ok: true };
+        // The tab is recorded as the recording it joins is: the popup says so when that shows secrets.
+        const { redact } = await recorder.addTab(message.tabId);
+        return { ok: true, redact };
       } catch (error) {
         return { ok: false, error: messages.errorText(error) };
       }
@@ -268,6 +269,8 @@ async function recordedTabs() {
           // Its number in its recording, and whether the recording follows new tabs.
           number: recorder.tabOf(tab.id)?.number ?? 1,
           follow: recorder.tabOf(tab.id)?.follow === true,
+          // Tabs it opened that its recording could not take (past its tab limit, or gone first).
+          skipped: recorder.tabOf(tab.id)?.skipped ?? 0,
         }),
         () => null,
       ),

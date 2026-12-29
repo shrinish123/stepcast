@@ -588,6 +588,7 @@ fn two_tab_session(store: &mut SessionStore, id: &str) -> std::path::PathBuf {
         t: 1400.0,
         tab: 2,
         reason: "target_closed".into(),
+        title: String::new(),
     });
     messages.push(step(id, 1410.0, StepKind::Switch, "App", "https://app.test/"));
     for message in messages {
@@ -662,8 +663,9 @@ fn a_session_that_followed_tabs_marks_each_row_with_its_tab_and_plays_each_tab()
         failed_load["request"], "request-2",
         "the second tab's request, not the first's"
     );
-    // The Info pane lists the tabs, with when the second came and went.
-    assert!(html.contains("Opened at 0.2s by tab 1, closed at 0.4s"), "{html}");
+    // The Info pane lists the tabs, which tab opened the second and that it closed, with no times.
+    assert!(html.contains("Opened by tab 1, closed"), "{html}");
+    assert!(!html.contains("Opened at"));
 }
 
 #[test]

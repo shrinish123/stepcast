@@ -18,7 +18,7 @@
   if (!source) {
     return;
   }
-  const { tabs = [], spans = [] } = JSON.parse(source.textContent);
+  const { tabs = [], spans = [], heading = [], given = false } = JSON.parse(source.textContent);
   if (tabs.length < 2) {
     return;
   }
@@ -30,7 +30,10 @@
     '.tab-stage[hidden], .tab-note[hidden] { display: none; }',
     '.tab-note { position: absolute; inset: auto 0 0; z-index: 2; margin: 0; padding: 6px 12px; font-size: 13px; color: var(--color-on-surface-variant); background: color-mix(in srgb, var(--color-surface-container-high) 94%, transparent); text-align: center; }',
     '.video-panel, .shots-stage { position: relative; }',
-    '.tab-filter { margin: 0; font: inherit; font-size: 13px; color: var(--color-on-surface); background: var(--color-surface-container-low); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-sm, 4px); padding: 2px 6px; }',
+    // One line, cut short with an ellipsis: a tab's title can be long.
+    '.tab-filter { margin: 0 0 0 auto; max-width: min(16em, 45%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: inherit; font-size: 13px; color: var(--color-on-surface); background: var(--color-surface-container-low); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-sm, 4px); padding: 2px 6px; }',
+    // A Steps row the filter hides: the timeline lays its rows out as a grid, which [hidden] alone does not undo.
+    '.timeline li[hidden] { display: none; }',
   ].join('\n');
   document.head.append(style);
 
@@ -248,10 +251,30 @@
     for (const shot of shots) shot.img.hidden = shot !== pick;
   };
 
+  // The heading under the players names the tab in front: its title (unless
+  // one given at the stop heads the report) and its address.
+  const h1 = document.querySelector('.page-header h1');
+  const address = document.querySelector('.page-header .page-url');
+  const first = { title: h1?.textContent ?? '', url: address?.textContent ?? '', href: address?.getAttribute('href') ?? null };
+  let headed = FIRST;
+  const head = (tab) => {
+    if (tab === headed) return;
+    headed = tab;
+    const own = tab === FIRST ? first : heading.find((each) => each.n === tab);
+    if (!own) return;
+    if (h1 && !given && tab !== FIRST) h1.textContent = own.title || own.url || labelOf(tab);
+    else if (h1 && !given) h1.textContent = first.title;
+    if (address) {
+      address.textContent = own.url;
+      if (address.tagName === 'A' && own.href) address.setAttribute('href', own.href);
+    }
+  };
+
   const visible = (panel) => panel && !panel.hidden;
   const moved = (at, playing) => {
     if (!Number.isFinite(at)) return;
     front = frontAt(at);
+    head(front);
     if (visible(replayPanel)) showReplay(front, at, playing);
     videoNote(visible(videoPanel) && front !== FIRST ? `Video shows ${labelOf(FIRST)} only; this moment is in ${labelOf(front)}` : null);
     if (visible(shotsStage?.closest('.panel'))) showShot(front, at);

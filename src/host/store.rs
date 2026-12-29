@@ -388,14 +388,20 @@ impl OpenSession {
     }
 
     /// A followed tab leaves the session: nothing more is taken of it.
-    fn close_tab(&mut self, t: Millis, tab: u32, reason: &str) -> Result<()> {
+    fn close_tab(&mut self, t: Millis, tab: u32, reason: &str, title: &str) -> Result<()> {
         let Some(state) = self.tabs.remove(&tab) else {
             return Ok(());
         };
         self.closed_tabs.push((tab, state.replay));
         self.tab = FIRST_TAB;
         let reason = self.redactor.redact_text(reason);
-        self.append(&Record::TabClose { t, tab, reason })
+        let title = self.redactor.redact_text(title);
+        self.append(&Record::TabClose {
+            t,
+            tab,
+            reason,
+            title,
+        })
     }
 
     /// Whether `bytes` more still fit in the session; counts what does not.
@@ -869,9 +875,26 @@ impl SessionStore {
                 t,
                 tab,
                 reason,
+                title,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    s.close_tab(t, tab, &reason)?;
+                    s.close_tab(t, tab, &reason, &title)?;
+                }
+            }
+            FromExtension::TabSkipped {
+                session,
+                t,
+                url,
+                reason,
+            } => {
+                if let Some(s) = self.in_tab(&session).filter(|s| s.tab == FIRST_TAB) {
+                    s.append_redacted(|redactor| {
+                        Some(Record::TabSkipped {
+                            t,
+                            url: redactor.redact_url(&url),
+                            reason: redactor.redact_text(&reason),
+                        })
+                    })?;
                 }
             }
             FromExtension::SessionEnd { session, t, reason } => {

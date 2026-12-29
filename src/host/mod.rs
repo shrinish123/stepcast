@@ -165,6 +165,7 @@ impl About {
             FromExtension::SessionEnd { session, .. } => ("session-end", Some(session), None),
             FromExtension::TabOpen { session, .. } => ("tab-open", Some(session), None),
             FromExtension::TabClose { session, .. } => ("tab-close", Some(session), None),
+            FromExtension::TabSkipped { session, .. } => ("tab-skipped", Some(session), None),
             FromExtension::VideoStart { session, .. } => ("video-start", Some(session), None),
             FromExtension::VideoChunk { session, .. } => ("video-chunk", Some(session), None),
             FromExtension::VideoEnd { session, .. } => ("video-end", Some(session), None),

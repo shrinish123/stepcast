@@ -51,7 +51,7 @@ pub type RequestId = u64;
 /// `title` and `description` of `stop`; 9 added following the tabs a
 /// recorded tab opens: `follow` in `start`, the `tab-open` and `tab-close`
 /// messages, the messages of a followed tab sent under its scoped session
-/// name (see [`scoped_session`]), and `switch` steps.
+/// name (see [`scoped_session`]), `switch` steps, and `tab-skipped`.
 pub const PROTOCOL: u32 = 9;
 
 /// The tab a recording started in. The tabs it follows are numbered from 2,
@@ -303,6 +303,26 @@ pub enum FromExtension {
         session: String,
         t: Millis,
         tab: u32,
+        #[serde(default, deserialize_with = "null_as_default")]
+        reason: String,
+        /// Its last title, which a tab that joined on its way to its first
+        /// page did not have yet; empty when unknown.
+        #[serde(
+            default,
+            deserialize_with = "null_as_default",
+            skip_serializing_if = "String::is_empty"
+        )]
+        title: String,
+    },
+    /// A tab the recording's tabs opened, to go to `url`, was not recorded,
+    /// for `reason`: the recording follows [`crate::host::store::MAX_TABS`]
+    /// tabs at most, or the tab closed (a sign-in popup that closes at once)
+    /// or could not be recorded before it joined.
+    TabSkipped {
+        session: String,
+        t: Millis,
+        #[serde(default, deserialize_with = "null_as_default")]
+        url: String,
         #[serde(default, deserialize_with = "null_as_default")]
         reason: String,
     },
@@ -874,6 +894,15 @@ pub enum Record {
     TabClose {
         t: Millis,
         tab: u32,
+        reason: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+    },
+    /// A tab the recording's tabs opened was not recorded, redacted; see
+    /// [`FromExtension::TabSkipped`].
+    TabSkipped {
+        t: Millis,
+        url: String,
         reason: String,
     },
     /// The video of the tab began at `t`, saved as `file` next to the events

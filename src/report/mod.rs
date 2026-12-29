@@ -192,7 +192,7 @@ pub fn read_recording(session_dir: &Path) -> Result<Recording> {
                 });
             }
         }
-        Record::TabClose { t, tab, reason } => {
+        Record::TabClose { t, tab, reason, .. } => {
             builder.add(&record);
             if let Some(of_tab) = tabs.get_mut(tab) {
                 of_tab.add(&Record::SessionEnd {

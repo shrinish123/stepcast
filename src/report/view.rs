@@ -839,6 +839,17 @@ fn notices(rec: &Recording) -> Vec<String> {
             count(rec.dropped)
         ));
     }
+    for skipped in &rec.tabs_skipped {
+        let what = if skipped.count == 1 {
+            format!("A tab it opened ({}) was", truncate(&skipped.url, MAX_HEADER_URL))
+        } else {
+            format!("{} tabs it opened were", count(skipped.count))
+        };
+        notices.push(format!(
+            "{what} not recorded: {}.",
+            skipped.reason.trim_end_matches('.')
+        ));
+    }
     if rec.child_events_dropped > 0 {
         notices.push(format!(
             "The events of the page's frames on other sites and workers reached their share of the session: {} later \
@@ -1086,7 +1097,18 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 let (title, full_title) = match (navigation, switched) {
                     (Some(navigation), _) => (describe_navigation(*navigation, *source, url, page), None),
                     // The tab named as the tab filter names it.
-                    (None, Some(switched)) => (format!("Switched to {}", switched.label()), None),
+                    // By the title the tab had then, which the step says.
+                    (None, Some(switched)) => (
+                        match element.name.as_str() {
+                            "" => format!("Switched to {}", switched.label()),
+                            name => format!(
+                                "Switched to Tab {}: {}",
+                                switched.number,
+                                short_name(name, MAX_STEP_NAME)
+                            ),
+                        },
+                        None,
+                    ),
                     (None, None) => {
                         let full = describe_step_named(
                             *kind,
@@ -1178,21 +1200,45 @@ fn tabs_data(rec: &Recording) -> String {
             }));
         }
     }
-    serde_json::json!({"tabs": panels::tabs(rec), "spans": spans})
-        .to_string()
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
+    // What the heading under the players says while each tab is in front:
+    // its title and address (the first tab's is the page's own heading),
+    // unless a title given at the stop heads the report.
+    let heading: Vec<serde_json::Value> = rec
+        .tabs
+        .iter()
+        .map(|tab| {
+            let url = tab
+                .final_url
+                .as_deref()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(&tab.url);
+            serde_json::json!({
+                "n": tab.number,
+                "title": truncate(&tab.title, MAX_TITLE),
+                "url": truncate(url, MAX_HEADER_URL),
+                "href": link_href(url),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "tabs": panels::tabs(rec),
+        "spans": spans,
+        "heading": heading,
+        "given": !rec.given_title.is_empty(),
+    })
+    .to_string()
+    .replace('<', "\\u003c")
+    .replace('>', "\\u003e")
+    .replace('&', "\\u0026")
 }
 
 /// The Info pane's groups, with a group of the tabs for a session that
-/// followed tabs: each tab's title or address, when it was opened and by
-/// which tab, and when it closed.
+/// followed tabs: each tab's title or address, which tab opened it, and
+/// whether it closed.
 fn tab_info(rec: &Recording, mut groups: Vec<super::info::InfoGroup>) -> Vec<super::info::InfoGroup> {
     if !rec.has_tabs() {
         return groups;
     }
-    let start = rec.started_at;
     let rows = rec
         .tabs
         .iter()
@@ -1209,12 +1255,12 @@ fn tab_info(rec: &Recording, mut groups: Vec<super::info::InfoGroup>) -> Vec<sup
             let mut said = Vec::new();
             if tab.number != model::FIRST_TAB {
                 said.push(match tab.opener {
-                    Some(opener) => format!("Opened at {} by tab {opener}", relative(tab.opened_at, start)),
-                    None => format!("Added at {}", relative(tab.opened_at, start)),
+                    Some(opener) => format!("Opened by tab {opener}"),
+                    None => "Added".to_string(),
                 });
             }
-            if let Some(closed) = tab.closed_at {
-                said.push(format!("closed at {}", relative(closed, start)));
+            if tab.closed_at.is_some() {
+                said.push("closed".to_string());
             }
             Some(super::info::InfoRow {
                 label,

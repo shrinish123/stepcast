@@ -172,6 +172,8 @@ async function main() {
     );
     const request = (part) => records.find((r) => r.type === 'cdp' && r.method === 'Network.requestWillBeSent' && r.params.request?.url?.includes(part));
     check(request('from-popup')?.tab === 2, "the popup's request is of tab 2");
+    const popupDocument = request('/popup.html');
+    check(popupDocument?.tab === 2 && popupDocument.params.type === 'Document', "the popup's own document request, made as it opened, is of tab 2");
     check(request('from-help-tab')?.tab === 3, "the new tab's request is of tab 3");
     check(request('from-first-tab')?.tab === 1, "the first tab's request is of tab 1");
     const step = (name) => records.find((r) => r.type === 'step' && r.kind === 'click' && r.element?.name === name);
@@ -193,6 +195,20 @@ async function main() {
     const switches = records.filter((r) => r.type === 'step' && r.kind === 'switch').map((r) => r.tab);
     check(switches.includes(1) && switches.length >= 2, `switching tabs made switch steps: ${JSON.stringify(switches)}`);
     check(existsSync(join(dir, 'replay-tab2.jsonl')) || existsSync(join(dir, 'replay-tab3.jsonl')), 'a followed tab has a replay of its own');
+    // The report's tab filter hides the other tabs' rows from sight.
+    const { targetId: reportId } = await cdp.send('Target.createTarget', { url: `file://${report}?tab=2` });
+    const view = new Session(cdp, (await cdp.send('Target.attachToTarget', { targetId: reportId, flatten: true })).sessionId);
+    await view.send('Runtime.enable');
+    for (let i = 0; i < 100 && (await view.evaluate('document.readyState')) !== 'complete'; i += 1) await sleep(100);
+    await sleep(500);
+    const shown = await view.evaluate(`(() => {
+      const rows = [...document.querySelectorAll('#steps .timeline > li[data-tab]')];
+      const seen = (li) => getComputedStyle(li).display !== 'none' && li.getBoundingClientRect().height > 0;
+      return { other: rows.filter((li) => li.dataset.tab !== '2').map(seen), own: rows.filter((li) => li.dataset.tab === '2').map(seen),
+        heading: document.querySelector('.page-header h1')?.textContent ?? '' };
+    })()`);
+    check(shown.own.length > 0 && shown.own.every(Boolean), `with ?tab=2 the Steps rows of tab 2 show (${shown.own.length})`);
+    check(shown.other.length > 0 && !shown.other.some(Boolean), `with ?tab=2 the other tabs' Steps rows are out of sight (${shown.other.length})`);
     const html = readFileSync(report, 'utf8');
     check(html.includes('tabs-data'), 'the report has its tabs');
     check(!html.includes(PASSWORD), 'the password is nowhere in the report');

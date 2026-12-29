@@ -160,6 +160,17 @@ pub struct Recording {
     /// several tabs; empty for one of one tab, whose entries are all of
     /// [`FIRST_TAB`] (see [`Self::entry_tab`]).
     pub entry_tabs: Vec<u32>,
+    /// Tabs the recording's tabs opened that it did not record, by reason,
+    /// in the order the reasons came (see [`Record::TabSkipped`]).
+    pub tabs_skipped: Vec<SkippedTabs>,
+}
+
+/// Tabs not recorded for one reason: how many, and the address the first went to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedTabs {
+    pub reason: String,
+    pub url: String,
+    pub count: usize,
 }
 
 /// A tab of a session that followed tabs.
@@ -1028,12 +1039,40 @@ impl RecordingBuilder {
                     });
                 }
             }
-            Record::TabClose { t, tab, reason } => {
+            Record::TabClose {
+                t,
+                tab,
+                reason,
+                title,
+            } => {
                 if let Some(known) = self.recording.tabs.iter_mut().find(|known| known.number == *tab) {
+                    // Its title by then, for a tab that joined before it had one.
+                    if !title.is_empty() {
+                        known.title = truncate(title, MAX_NAME);
+                    }
                     known.closed_at.get_or_insert(*t);
                     known
                         .close_reason
                         .get_or_insert_with(|| truncate(reason, MAX_NAME));
+                }
+            }
+            Record::TabSkipped { url, reason, .. } => {
+                let reason = truncate(reason, MAX_NAME);
+                match self
+                    .recording
+                    .tabs_skipped
+                    .iter_mut()
+                    .find(|known| known.reason == reason)
+                {
+                    Some(known) => known.count += 1,
+                    None if self.recording.tabs_skipped.len() < MAX_SKIP_REASONS => {
+                        self.recording.tabs_skipped.push(SkippedTabs {
+                            reason,
+                            url: truncate(url, MAX_TEXT),
+                            count: 1,
+                        })
+                    }
+                    None => {}
                 }
             }
             // Read by `report::read_recording`, which hands each tab's records to a builder of its own.
@@ -1788,6 +1827,21 @@ pub fn merge_tabs(mut lead: Recording, tabs: Vec<(u32, Recording)>) -> Recording
     let mut requests = std::mem::take(&mut lead.requests);
     let mut console = std::mem::take(&mut lead.console);
     for (number, mut rec) in tabs {
+        // A tab joins on its way to its first page, before it has a title:
+        // the title its switch steps saw names it, the last one.
+        let seen_title = rec.timeline.iter().rev().find_map(|entry| match entry {
+            Entry::Step {
+                kind: StepKind::Switch,
+                element,
+                ..
+            } if !element.name.is_empty() => Some(element.name.clone()),
+            _ => None,
+        });
+        if let (Some(title), Some(tab)) = (seen_title, lead.tabs.iter_mut().find(|tab| tab.number == number))
+            && tab.title.is_empty()
+        {
+            tab.title = title;
+        }
         for request in &mut rec.requests {
             request.tab = number;
         }
@@ -2098,7 +2152,8 @@ fn record_time(record: &Record) -> Millis {
         | Record::ShotSkipped { t, .. }
         | Record::Environment { t, .. }
         | Record::TabOpen { t, .. }
-        | Record::TabClose { t, .. } => *t,
+        | Record::TabClose { t, .. }
+        | Record::TabSkipped { t, .. } => *t,
         // Not a moment of its own.
         Record::InTab { .. } => Millis::NAN,
     }

@@ -16,6 +16,7 @@ use super::view::{
     MAX_STEP_NAME, UNTITLED, describe_navigation, describe_step_named, element_selector, relative,
     status_label,
 };
+use crate::protocol::StepKind;
 use std::fmt::Write;
 
 /// Steps, console errors and failed requests listed; past these the brief
@@ -90,10 +91,29 @@ fn browser(rec: &Recording) -> Option<String> {
     .map(|text| one_line(&text, MAX_LINE))
 }
 
+/// `[tab 2] ` before a line of a session that followed tabs, so an agent
+/// knows which tab it was in; nothing for a session of one tab.
+fn tab_mark(rec: &Recording, tab: u32) -> String {
+    if rec.has_tabs() {
+        format!("[tab {tab}] ")
+    } else {
+        String::new()
+    }
+}
+
 fn steps(out: &mut String, rec: &Recording) {
-    let mut page = rec.url.as_str();
+    // Each tab's own page, which its page changes are named against.
+    let mut pages: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
     let mut lines = Vec::new();
-    for entry in &rec.timeline {
+    for (index, entry) in rec.timeline.iter().enumerate() {
+        let tab = rec.entry_tab(index);
+        let page = pages.entry(tab).or_insert_with(|| {
+            if tab == crate::protocol::FIRST_TAB {
+                rec.url.as_str()
+            } else {
+                rec.tab(tab).map_or("", |known| known.url.as_str())
+            }
+        });
         match entry {
             Entry::Step {
                 kind,
@@ -106,6 +126,12 @@ fn steps(out: &mut String, rec: &Recording) {
             } => {
                 let text = match navigation {
                     Some(navigation) => describe_navigation(*navigation, *source, url, page),
+                    None if *kind == StepKind::Switch && rec.has_tabs() => {
+                        format!(
+                            "Switched to tab {tab}: {}",
+                            one_line(&element.name, MAX_STEP_NAME)
+                        )
+                    }
                     None => {
                         let text = describe_step_named(
                             *kind,
@@ -121,11 +147,11 @@ fn steps(out: &mut String, rec: &Recording) {
                     }
                 };
                 if !url.is_empty() {
-                    page = url;
+                    *page = url;
                 }
-                lines.push(one_line(&text, MAX_LINE));
+                lines.push(format!("{}{}", tab_mark(rec, tab), one_line(&text, MAX_LINE)));
             }
-            Entry::Navigation { url, .. } => page = url,
+            Entry::Navigation { url, .. } => *page = url,
             _ => {}
         }
     }
@@ -170,7 +196,8 @@ fn errors(out: &mut String, rec: &Recording) {
         };
         let _ = writeln!(
             out,
-            "- {} {}{repeat}",
+            "- {}{} {}{repeat}",
+            tab_mark(rec, message.tab),
             relative(message.at, rec.started_at),
             one_line(&message.text, MAX_LINE)
         );
@@ -218,7 +245,8 @@ fn requests(out: &mut String, rec: &Recording) {
     for r in failed.iter().take(MAX_REQUESTS) {
         let _ = writeln!(
             out,
-            "- {} {} {} {}",
+            "- {}{} {} {} {}",
+            tab_mark(rec, r.tab),
             relative(r.started_at, rec.started_at),
             one_line(&r.method, 20),
             one_line(&status_label(r), 80),

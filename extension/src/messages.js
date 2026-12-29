@@ -335,8 +335,17 @@ export function tabOpen(session, t, number, tab, opener = null) {
   return message;
 }
 
-export function tabClose(session, t, number, reason) {
-  return { type: 'tab-close', session, t: time(t), tab: number, reason: text(reason) };
+/** A tab recording `session`'s tabs opened, to go to `url`, was not recorded, for `reason`. */
+export function tabSkipped(session, t, url, reason) {
+  return { type: 'tab-skipped', session, t: time(t), url: stepUrl(url).slice(0, MAX_TAB_URL), reason: text(reason) };
+}
+
+/** Tab number `tab` left recording `session`, for `reason`; `title` is its last title, left out when unknown. */
+export function tabClose(session, t, number, reason, title = '') {
+  const message = { type: 'tab-close', session, t: time(t), tab: number, reason: text(reason) };
+  const last = clipped(title, MAX_TAB_TITLE);
+  if (last) message.title = last;
+  return message;
 }
 
 export function sessionEnd(session, t, reason) {

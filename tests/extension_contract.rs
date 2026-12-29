@@ -83,6 +83,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::SessionEnd { .. } => "session-end",
         FromExtension::TabOpen { .. } => "tab-open",
         FromExtension::TabClose { .. } => "tab-close",
+        FromExtension::TabSkipped { .. } => "tab-skipped",
         FromExtension::VideoStart { .. } => "video-start",
         FromExtension::VideoChunk { .. } => "video-chunk",
         FromExtension::VideoEnd { .. } => "video-end",
@@ -91,7 +92,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Environment { .. } => "environment",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 18] = [
+const FROM_EXTENSION_TYPES: [&str; 19] = [
     "hello",
     "error",
     "session-start",
@@ -104,6 +105,7 @@ const FROM_EXTENSION_TYPES: [&str; 18] = [
     "session-end",
     "tab-open",
     "tab-close",
+    "tab-skipped",
     "video-start",
     "video-chunk",
     "video-end",

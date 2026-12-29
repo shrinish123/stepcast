@@ -418,6 +418,9 @@ function tagged(params, child) {
   return { ...params, stepcastTarget: child.tag };
 }
 
+/** Requests a followed tab made before it joined, kept at most (see takeEarly). */
+const MAX_EARLY_EVENTS = 500;
+
 /** Requests of a child left out kept until their answer, at most (see admitChildRequest). */
 const MAX_REFUSED_PENDING = 100;
 
@@ -690,6 +693,10 @@ export function uniqueSessionId(tabId, now = new Date()) {
 
 /** The most tabs one recording follows, its first tab included: MAX_TABS in src/host/store.rs. */
 export const MAX_TABS = 16;
+/** Why a tab its tabs opened did not join a recording that has MAX_TABS. */
+export const TABS_FULL = `the recording follows ${MAX_TABS} tabs at most`;
+/** Why one did not join as it closed, or could not be recorded, first. */
+export const TAB_GONE = 'it closed, or could not be recorded, before it could join';
 
 /**
  * The tabs of one recording: the first tab's Session (`lead`), whose ID the
@@ -703,8 +710,10 @@ class Recording {
     this.follow = follow;
     /** @type {Map<number, Session>} */
     this.tabs = new Map([[FIRST_TAB, lead]]);
-    /** Numbers handed out so far: a tab that left keeps its number. */
+    /** Numbers handed out so far, as tabs joined: a tab that left keeps its number. */
     this.numbered = FIRST_TAB;
+    /** Tabs its tabs opened that could not join: past MAX_TABS, or gone before they could. */
+    this.skipped = 0;
     /** The number of the tab last brought to the front. */
     this.front = FIRST_TAB;
   }
@@ -719,10 +728,13 @@ class Session {
   constructor(tabId, generation, recording = null) {
     /** The recording this tab joined, when it is a followed tab; a first tab's is set once it starts. */
     this.recording = recording;
-    /** Its number in its recording: FIRST_TAB for the tab a recording started in. */
-    this.tabNumber = recording ? recording.numbered + 1 : FIRST_TAB;
-    if (recording) recording.numbered = this.tabNumber;
-    this.id = recording ? scopedSession(recording.id, this.tabNumber) : uniqueSessionId(tabId);
+    /**
+     * Its number in its recording: FIRST_TAB for the tab a recording started
+     * in; a followed tab's is handed out as it joins (see begin), null until.
+     */
+    this.tabNumber = recording ? null : FIRST_TAB;
+    // A followed tab's name is its recording's and its number, once it has one.
+    this.id = recording ? `${recording.id}:joining` : uniqueSessionId(tabId);
     this.target = { tabId };
     /**
      * Whether typed values are masked and fields covered in screenshots:
@@ -1054,11 +1066,14 @@ export class Recorder {
     if (current) throw new Error('already recording this tab');
     if (this.lingering.has(tab.id)) throw new Error(NOT_ANSWERING);
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
-    if (join && (join.recording.full || !this.recordingGoesOn(join.recording))) throw new Error(ENDED_EARLY);
+    if (join && !this.recordingGoesOn(join.recording)) throw new Error(ENDED_EARLY);
+    if (join?.recording.full) throw new Error(TABS_FULL);
     const session = new Session(tab.id, this.host.generation, join?.recording ?? null);
     if (join) {
       session.redact = join.recording.lead.redact;
       session.opener = join.opener;
+      session.early = join.early ?? null;
+      if (session.early) session.early.session = session;
       video = false;
     } else {
       session.redact = redact !== false;
@@ -1123,30 +1138,89 @@ export class Recorder {
     const source = this.sessions.get(details?.sourceTabId);
     const tabId = details?.tabId;
     if (!source?.recording?.follow || !Number.isInteger(tabId) || this.busy(tabId)) return null;
-    return this.joinTab(source.recording, tabId, source.tabNumber);
+    const { recording } = source;
+    if (!this.recordingGoesOn(recording)) return null;
+    if (recording.full) {
+      this.tabSkipped(recording, details.url, TABS_FULL);
+      return null;
+    }
+    return this.joinTab(recording, tabId, source.tabNumber, this.takeEarly(tabId, details.url));
   }
 
   /**
-   * The person adds tab `tabId` to the recording going on, from the popup.
-   * Rejects when there is none, or the tab cannot be recorded.
+   * Starts taking the requests of tab `tabId`, just opened to go to `url`,
+   * from chrome.webRequest, before its debugger is on: a popup's first page
+   * (a sign-in that closes at once) is often requested before an attach
+   * could be. Held until the tab joins, then sent as its first requests
+   * (see flushEarly); no new one is taken once its debugger, or the
+   * webRequest log of a tab recorded without it, takes over.
    */
-  async addTab(tabId) {
-    const recordings = [...this.sessions.values()].filter((session) => !session.followed && session.announced && !session.stopping);
-    const lead = recordings.at(-1);
-    if (!lead) throw new Error('nothing is being recorded');
-    if (this.busy(tabId)) throw new Error('already recording this tab');
-    if (lead.recording.full) throw new Error(`the recording has ${MAX_TABS} tabs already`);
-    await this.start(await chrome.tabs.get(tabId), null, { join: { recording: lead.recording, opener: null } });
+  takeEarly(tabId, url) {
+    const early = { url: typeof url === 'string' ? url : '', events: [], session: null, log: null };
+    early.log = new NetworkLog(tabId, (method, params) => {
+      const t = Date.now();
+      const { session } = early;
+      if (session?.announced) {
+        if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, method, params));
+      } else if (early.events.length < MAX_EARLY_EVENTS) {
+        early.events.push([t, method, params]);
+      }
+    });
+    early.log.start();
+    return early;
   }
 
-  /** Records `tabId` as one more tab of `recording`, opened by its tab `opener`. Never rejects. */
-  async joinTab(recording, tabId, opener) {
-    if (recording.full || !this.recordingGoesOn(recording)) return;
+  /** Sends the requests a tab made before it joined, as it joins. */
+  flushEarly(session) {
+    const early = session.early;
+    if (!early) return;
+    for (const [t, method, params] of early.events.splice(0)) this.post(session, messages.cdp(session.id, t, method, params));
+  }
+
+  /** Tells the host that a tab `recording`'s tabs opened, to go to `url`, was not recorded, and why. */
+  tabSkipped(recording, url, reason) {
+    recording.skipped += 1;
+    const { lead } = recording;
+    if (this.isCurrent(lead) && !lead.stopping) this.post(lead, messages.tabSkipped(recording.id, Date.now(), url, reason));
+  }
+
+  /**
+   * The person adds tab `tabId` to the recording going on, from the popup:
+   * the one recording, or of several the one whose first tab is in the
+   * same window. Resolves to whether that recording hides secrets, which
+   * the tab is then recorded with; rejects when there is none to join, or
+   * the tab cannot be recorded.
+   */
+  async addTab(tabId) {
+    const leads = [...this.sessions.values()].filter((session) => !session.followed && session.announced && !session.stopping);
+    if (leads.length === 0) throw new Error('nothing is being recorded');
+    if (this.busy(tabId)) throw new Error('already recording this tab');
+    let lead = leads.length === 1 ? leads[0] : null;
+    if (!lead) {
+      const { windowId } = await chrome.tabs.get(tabId);
+      const windows = await Promise.all(leads.map((each) => chrome.tabs.get(each.target.tabId).then((tab) => tab.windowId, () => null)));
+      const here = leads.filter((_, i) => windows[i] === windowId);
+      if (here.length !== 1) throw new Error('more than one recording is going on, so it is not clear which this tab would join');
+      [lead] = here;
+    }
+    if (lead.recording.full) throw new Error(TABS_FULL);
+    await this.start(await chrome.tabs.get(tabId), null, { join: { recording: lead.recording, opener: null } });
+    return { redact: lead.redact };
+  }
+
+  /**
+   * Records `tabId` as one more tab of `recording`, opened by its tab
+   * `opener`, with the requests `early` took. Never rejects: a tab that
+   * cannot join is said not recorded.
+   */
+  async joinTab(recording, tabId, opener, early = null) {
     try {
       const tab = await chrome.tabs.get(tabId);
-      await this.start(tab, null, { join: { recording, opener } });
-    } catch {
-      // Closed already, or a page that cannot be recorded (chrome://): it is left out.
+      await this.start(tab, null, { join: { recording, opener, early } });
+    } catch (error) {
+      // Closed already (a sign-in that closes at once), or a page that cannot be recorded (chrome://).
+      early?.log.stop();
+      if (this.recordingGoesOn(recording)) this.tabSkipped(recording, early?.url ?? '', error?.message === TABS_FULL ? TABS_FULL : TAB_GONE);
     }
   }
 
@@ -1309,10 +1383,17 @@ export class Recorder {
     }
     // A stop or the tab's end that came while the limits were found.
     if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
-    // A tab that would join a recording that ended meanwhile does not.
-    if (session.followed && !this.recordingGoesOn(session.recording)) {
+    // A tab that would join a recording that ended, or filled up, meanwhile does not.
+    if (session.followed && (!this.recordingGoesOn(session.recording) || session.recording.full)) {
       this.giveUp(session);
-      throw new Error(ENDED_EARLY);
+      throw new Error(session.recording.full ? TABS_FULL : ENDED_EARLY);
+    }
+    if (session.followed) {
+      // Numbered only now, so a tab that never joined takes no number.
+      session.recording.numbered += 1;
+      session.tabNumber = session.recording.numbered;
+      session.id = scopedSession(session.recording.id, session.tabNumber);
+      for (const message of session.notRecordedWaiting) message.session = session.id;
     }
     session.announced = true;
     const t = Date.now();
@@ -1322,7 +1403,11 @@ export class Recorder {
       const { recording } = session;
       // One of its tabs from here, so the recording's end ends it first.
       recording.tabs.set(session.tabNumber, session);
-      this.host.send(messages.tabOpen(recording.id, t, session.tabNumber, tab, session.opener));
+      // A tab still on its way to its first page has no address yet: the one Chrome said it opens.
+      const shown = tab.url && tab.url !== 'about:blank' ? tab : { ...tab, url: session.early?.url ?? tab.url };
+      this.host.send(messages.tabOpen(recording.id, t, session.tabNumber, shown, session.opener));
+      // The requests it made before its debugger was on (see takeEarly).
+      this.flushEarly(session);
     } else {
       this.notice = null;
       this.host.send(messages.sessionStart(session.id, t, tab, request, limits, session.redact));
@@ -1424,6 +1509,8 @@ export class Recorder {
     try {
       for (const [domain, params] of DOMAINS) {
         await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
+        // The debugger takes the tab's new requests from here: the early ones end on their own.
+        if (domain === 'Network') session.early?.log.stopNew();
         if (!this.isCurrent(session) || session.debuggerFree) break;
       }
     } catch (error) {
@@ -2721,6 +2808,8 @@ export class Recorder {
    */
   onTabUpdated(tabId, change, tab) {
     const session = this.sessions.get(tabId);
+    // A followed tab's title, which its tab-close says: it joined before it had one.
+    if (session?.followed && typeof change.title === 'string') session.title = change.title;
     if (!session?.announced || session.stopping || !session.debuggerFree) return;
     const network = session.network;
     // Chrome names the address only when it changes: a reload, or a form
@@ -2786,6 +2875,7 @@ export class Recorder {
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
     });
     session.network.start();
+    session.early?.log.stopNew();
     // The load the debugger saw start (often the one that brought the other
     // extension's frame) is a new page when the tab says it arrived.
     session.network.documentRequested(session.documentRequested?.url);
@@ -3171,11 +3261,14 @@ export class Recorder {
     this.sessions.delete(session.target.tabId);
     this.disarmPage(session);
     this.stopWithoutDebugger(session);
+    session.early?.log.stop();
     const { recording } = session;
     if (session.followed) {
       // It leaves its recording, which goes on in its other tabs.
       if (recording.tabs.get(session.tabNumber) === session) recording.tabs.delete(session.tabNumber);
-      if (session.announced && this.hostKnows(session)) this.host.send(messages.tabClose(recording.id, t, session.tabNumber, reason));
+      if (session.announced && this.hostKnows(session)) {
+        this.host.send(messages.tabClose(recording.id, t, session.tabNumber, reason, session.title ?? ''));
+      }
       return Promise.resolve();
     }
     // The first tab's end ends its followed tabs first: nothing of theirs may come after the session-end.
@@ -3240,7 +3333,9 @@ export class Recorder {
   /** The number of `tabId` in its recording, and whether that recording follows new tabs. */
   tabOf(tabId) {
     const session = this.sessions.get(tabId);
-    return session?.recording ? { number: session.tabNumber, follow: session.recording.follow } : null;
+    return session?.recording
+      ? { number: session.tabNumber, follow: session.recording.follow, skipped: session.recording.skipped }
+      : null;
   }
 
   /** Whether the recording of `tabId` hides secrets (it has redaction on). */

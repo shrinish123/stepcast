@@ -51,6 +51,7 @@ fn close(tab: u32, t: f64) -> FromExtension {
         t: T0 + t,
         tab,
         reason: "target_closed".into(),
+        title: String::new(),
     }
 }
 
@@ -433,4 +434,71 @@ fn the_new_records_read_back() {
         let record = Record::from_json(line.as_bytes()).unwrap();
         assert_eq!(serde_json::to_string(&record).unwrap(), line);
     }
+}
+
+#[test]
+fn a_tab_that_could_not_join_is_said_not_recorded_and_a_tab_is_named_by_its_later_title() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = record(
+        tmp.path(),
+        vec![
+            start(),
+            FromExtension::TabSkipped {
+                session: ID.into(),
+                t: T0 + 10.0,
+                url: "https://auth.test/silent?access_token=SECRET_SKIPPED".into(),
+                reason: "it closed, or could not be recorded, before it could join".into(),
+            },
+            // Joined on its way to its first page: no title yet.
+            open(2, 20.0, "https://auth.test/", "", Some(1)),
+            step(2, 30.0, StepKind::Switch, "Sign in", "https://auth.test/", None),
+            open(3, 40.0, "https://help.test/", "", Some(1)),
+            FromExtension::TabClose {
+                session: ID.into(),
+                t: T0 + 50.0,
+                tab: 3,
+                reason: "target_closed".into(),
+                title: "Help centre".into(),
+            },
+            end(60.0),
+        ],
+    );
+    assert!(
+        !fs::read_to_string(dir.join(EVENTS_FILE))
+            .unwrap()
+            .contains("SECRET_SKIPPED")
+    );
+    let rec = read_recording(&dir).unwrap();
+    assert_eq!(rec.tabs_skipped.len(), 1);
+    assert_eq!(rec.tabs_skipped[0].count, 1);
+    assert_eq!(rec.tab(2).unwrap().label(), "Tab 2: Sign in");
+    assert_eq!(rec.tab(3).unwrap().label(), "Tab 3: Help centre");
+    let html = fs::read_to_string(stepcast::report::build(&dir).unwrap()).unwrap();
+    assert!(
+        html.contains("A tab it opened (https://auth.test/silent"),
+        "notice"
+    );
+    assert!(html.contains("was not recorded: it closed"));
+}
+
+#[test]
+fn the_agent_brief_marks_steps_requests_and_errors_with_their_tab_only_with_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = record(tmp.path(), three_tabs());
+    let brief = stepcast::report::brief::brief(&read_recording(&dir).unwrap(), None);
+    assert!(brief.contains("[tab 1] Clicked"), "{brief}");
+    assert!(brief.contains("[tab 2] Switched to tab 2: Sign in"), "{brief}");
+    assert!(brief.contains("[tab 1] 0.2s GET 401"), "{brief}");
+    assert!(brief.contains("[tab 2] 0.2s popup failed"), "{brief}");
+    let one = tempfile::tempdir().unwrap();
+    let dir = record(
+        one.path(),
+        vec![
+            start(),
+            step(1, 100.0, StepKind::Click, "Go", "https://app.test/", None),
+            end(200.0),
+        ],
+    );
+    let brief = stepcast::report::brief::brief(&read_recording(&dir).unwrap(), None);
+    assert!(!brief.contains("[tab"), "{brief}");
 }
