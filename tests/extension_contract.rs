@@ -25,7 +25,7 @@ const PINNED: Pinned = Pinned {
     fixture: 15079249341014676691,
     page_messages: PAGE_MESSAGES,
 };
-const PAGE_MESSAGES: u64 = 15252158119587105411;
+const PAGE_MESSAGES: u64 = 7811361339472526879;
 
 /// Each protocol with the manifest version it was first released in, the
 /// latest last: a new protocol gets a row with a new version, as only a new
