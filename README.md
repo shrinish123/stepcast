@@ -719,7 +719,7 @@ To work on the report's look, set `STEPCAST_TEMPLATES=$PWD/templates`:
 `stepcast report <session>` then reads the scripts, styles and font from there,
 and `--watch` rebuilds the report on every change, without rebuilding stepcast.
 The markup, `templates/report.html`, is compiled in: after editing it run
-`cargo run -- report <session>`, a debug build that takes about BUILDTIME.
+`cargo run -- report <session>`, whose debug build takes about 5 seconds.
 
 After you update an unpacked build of the extension (a `git pull`, or your own
 change), open `chrome://extensions` and click Reload on stepcast. Chrome keeps
