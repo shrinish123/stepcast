@@ -418,6 +418,8 @@ function tagged(params, child) {
   return { ...params, stepcastTarget: child.tag };
 }
 
+/** How long the requests of a tab a recorded tab opened are held for it to join (see onTabCreated). */
+const EARLY_MS = 10000;
 /** Requests a followed tab made before it joined, kept at most (see takeEarly). */
 const MAX_EARLY_EVENTS = 500;
 
@@ -984,6 +986,10 @@ export class Recorder {
     chrome.windows?.onFocusChanged?.addListener((windowId) => this.onWindowFocused(windowId));
     // A tab a recorded tab opens: window.open, a target=_blank link, a link opened in a new tab.
     chrome.webNavigation?.onCreatedNavigationTarget?.addListener((details) => this.onTabOpened(details));
+    // The same tab, told of sooner: its requests are taken from then on (see takeEarly).
+    chrome.tabs.onCreated?.addListener((tab) => this.onTabCreated(tab));
+    /** Tabs opened by recorded tabs whose requests are taken until they join, by tab id. */
+    this.early = new Map();
     this.ready = Promise.all([Recorder.releaseOrphanedTabs(this.timeouts.script), video.closeOrphans()]);
   }
 
@@ -1144,7 +1150,28 @@ export class Recorder {
       this.tabSkipped(recording, details.url, TABS_FULL);
       return null;
     }
-    return this.joinTab(recording, tabId, source.tabNumber, this.takeEarly(tabId, details.url));
+    const early = this.early.get(tabId) ?? this.takeEarly(tabId, details.url);
+    this.early.delete(tabId);
+    if (!early.url && typeof details.url === 'string') early.url = details.url;
+    return this.joinTab(recording, tabId, source.tabNumber, early);
+  }
+
+  /**
+   * A tab was created (chrome.tabs.onCreated), which Chrome says before its
+   * first request: one a recorded tab of a recording that follows tabs
+   * opened has its requests taken from now, until it joins (see
+   * onTabOpened), or for EARLY_MS, after which they are dropped unsent.
+   */
+  onTabCreated(tab) {
+    const source = this.sessions.get(tab?.openerTabId);
+    if (!source?.recording?.follow || !Number.isInteger(tab.id) || this.busy(tab.id) || this.early.has(tab.id)) return;
+    const early = this.takeEarly(tab.id, tab.pendingUrl ?? (tab.url === 'about:blank' ? '' : tab.url));
+    this.early.set(tab.id, early);
+    setTimeout(() => {
+      if (this.early.get(tab.id) !== early) return;
+      this.early.delete(tab.id);
+      early.log.stop();
+    }, EARLY_MS);
   }
 
   /**
