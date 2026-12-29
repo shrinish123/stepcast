@@ -159,6 +159,7 @@ impl About {
             FromExtension::Cdp { session, .. } => ("cdp", Some(session), None),
             FromExtension::Step { session, .. } => ("step", Some(session), None),
             FromExtension::Mark { session, .. } => ("mark", Some(session), None),
+            FromExtension::Classify { session, .. } => ("classify", Some(session), None),
             FromExtension::Details { session, .. } => ("details", Some(session), None),
             FromExtension::Shot { session, .. } => ("shot", Some(session), None),
             FromExtension::Replay { session, .. } => ("replay", Some(session), None),
@@ -898,6 +899,15 @@ impl Host {
                 }
                 Ok(None)
             }
+            FromExtension::Classify {
+                session,
+                request,
+                values,
+            } => {
+                let masked = self.store.classify(&session, &values);
+                self.outgoing.push(ToExtension::Classified { request, masked });
+                Ok(None)
+            }
             _ => self.store.handle(msg).map(|_| None),
         }
     }
@@ -1534,7 +1544,7 @@ mod tests {
     /// The reports and the failed sessions of a `stop` reply.
     fn stopped(reply: Result<ControlResponse, mpsc::TryRecvError>) -> (Vec<String>, Vec<FailedSession>) {
         match reply {
-            Ok(ControlResponse::Stopped { reports, failed }) => (reports, failed),
+            Ok(ControlResponse::Stopped { reports, failed, .. }) => (reports, failed),
             other => panic!("stop was not answered with what it saved: {other:?}"),
         }
     }
@@ -2200,6 +2210,7 @@ mod tests {
         assert_eq!(
             report.try_recv().unwrap(),
             ControlResponse::Stopped {
+                details: false,
                 reports: Vec::new(),
                 failed: vec![FailedSession {
                     session: "s1".into(),
@@ -2802,7 +2813,7 @@ mod tests {
         let mine = end(&mut host, "mine");
         let built = mine.complete();
         host.report_built(mine, built).unwrap();
-        let ControlResponse::Stopped { reports, failed } = answer.try_recv().unwrap() else {
+        let ControlResponse::Stopped { reports, failed, .. } = answer.try_recv().unwrap() else {
             panic!("not answered")
         };
         assert_eq!(reports.len(), 1, "{reports:?}");
@@ -2826,7 +2837,7 @@ mod tests {
         let _a = end(&mut host, "a");
         start(&mut host, "later");
         let _later = end(&mut host, "later");
-        let Some(ControlResponse::Stopped { reports, failed }) = host.give_up_stop(id) else {
+        let Some(ControlResponse::Stopped { reports, failed, .. }) = host.give_up_stop(id) else {
             panic!("what ended goes unmentioned")
         };
         assert!(reports.is_empty(), "{reports:?}");

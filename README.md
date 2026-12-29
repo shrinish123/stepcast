@@ -153,7 +153,9 @@ The popup's Stop has an optional title and description beside it, and
 `stepcast stop` takes them as `--title` and `--description` (the MCP tool as
 `title` and `description`). The report shows the title as its heading, in
 place of the page's, and the description under it as plain text; both are
-redacted as the recording is.
+redacted as the recording is, then cut to 200 and 4,000 characters. A
+`stepcast stop` newer than the running host (Chrome not restarted since an
+update) warns that the host did not save them.
 
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
@@ -268,21 +270,22 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
-not redacted. In screenshots a form field shows its text only when it is
-neither secret (a password, a card number, a one-time code: the fields whose
-steps say `[redacted]`) nor holds a value that could be one. Just for the
+not redacted. In screenshots a form field shows its text only when its
+step would show it: a secret field (a password, a card number, a one-time
+code: the fields whose steps say `[redacted]`) never does, and for the others
+the extension asks the stepcast app, just before each capture, which of their
+values it would mask in a step, through the same redaction. Just for the
 moment of each capture, a stylesheet that only the extension can add (not
-part of the page, and gone right after) draws the text of every other field
-transparent, selected text included, and hides the value of such selects and
-date fields. Could be one is a deliberately broad check, not the host's
-redaction: a run of 6 or more digits (spaces, dots, dashes and slashes
-between them do not count), a long mix of letters and digits, `name=` or
-`name:` with a secret-looking name, an address with a query string or a
-password, a known token prefix or a credential after `Bearer`, or more than
-20,000 characters. So a search
-box with "blue mug" or "TE-40514" shows what was searched, while a phone
-number or an order ID in a plain field stays covered, and so does a field
-the extension could not check in time. A screenshot is skipped
+part of the page, and gone right after) draws the text of those fields
+transparent, selected text included, and hides the value of such selects. So
+a search box with "blue mug" shows what was searched, and a date picker its
+date, while a field holding what a step would print as `[redacted]` stays
+covered. A field the app did not answer about in time, one with a very long
+value, and a read-only field (a clock, a live total) stay covered too. A
+screenshot under which a field changed or a frame loaded a new page is taken
+once more, with that field covered; if it happens again, the screenshot is
+skipped, and so is one where the page copied the covering's mark onto a field
+of its own. A screenshot is skipped
 (the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich
@@ -364,9 +367,11 @@ Without the debugger:
   with the debugger). Step screenshots still wait for the page to
   settle, on the requests `chrome.webRequest` sees.
 - **Video:** tab capture (recordings started from the popup) goes on. The
-  screencast (recordings an agent starts) needs the debugger: it stops when
-  the debugger is cut off, and does not start without it (`stepcast start`
-  says so); the report says so too.
+  screencast (recordings an agent starts) needs the debugger: when the
+  debugger is cut off the video holds its last picture, and goes on once
+  stepcast gets the debugger back; if it is not back within a minute the
+  video stops there, and the report says why. A screencast does not start
+  without the debugger (`stepcast start` says so).
 
 The report says which stretch was recorded without the debugger and why, and
 the MCP `get_summary` tool lists those stretches as `debugger_free`.

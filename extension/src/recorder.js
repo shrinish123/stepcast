@@ -99,7 +99,7 @@
 import { ALL_CONSOLE, ALL_REQUESTS, ChildLimits, TokenBucket, consoleBytes, consoleSignature } from './child-limits.js';
 import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, expandable, expandInto } from './console-objects.js';
 import { readEnvironment } from './environment.js';
-import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
+import { FieldMask, FieldsUncovered, OVERTAKEN, uncoverLeftTabs } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
@@ -561,6 +561,14 @@ const DOCUMENT_ON_ITS_WAY = 'document-before-the-cut-off';
 const CONSOLE_DRAIN_MS = 1000;
 const NO_SCREENCAST =
   'the tab is recorded without the debugger, and without it only tab capture, for a recording started from the popup, can film it';
+/**
+ * How long a step's screenshot waits for the host to say which fields
+ * show; fields not answered for by then stay covered. Steps come fast, and
+ * a screenshot taken late would show the next step's page.
+ */
+const STEP_CLASSIFY_MS = 150;
+/** How long a classify request waits for the host's answer; FieldMask gives up sooner. */
+const CLASSIFY_WAIT_MS = 5000;
 const SCREENCAST_LOST = 'Chrome cut off the debugger, which films the video of a recording an agent starts';
 /** A step's screenshot that would show the next page: see onStep. */
 export const PAGE_LEFT =
@@ -861,7 +869,10 @@ export class Recorder {
     this.host = host;
     this.video = video;
     this.visibleTab = new VisibleTabCapture({ minIntervalMs: timeouts.visibleTabIntervalMs });
-    this.mask = new FieldMask();
+    this.mask = new FieldMask({ classify: (tabId, values) => this.classify(tabId, values) });
+    /** The host's answers awaited to `classify` requests, by request id, and the last id. */
+    this.classifying = new Map();
+    this.classifyRequests = 0;
     this.timeouts = {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
@@ -939,10 +950,11 @@ export class Recorder {
             detachQuietly({ tabId }, detachMs),
             disarmTab(tabId),
             disarmConsole(tabId, SCRIPT_TIMEOUT_MS),
-            uncoverTab(tabId),
           ]),
         ),
       );
+      // Every tab's covering, noted or not with an attachment.
+      await uncoverLeftTabs();
       await chrome.storage.session.remove(noted);
     } catch {
       // Nothing to release.
@@ -2811,6 +2823,8 @@ export class Recorder {
     }
     session.debugger = 'attached';
     this.backToDebugger(session);
+    // A screencast video paused when the debugger went goes on.
+    this.video.debuggerBack(session.id);
   }
 
   /**
@@ -3111,6 +3125,38 @@ export class Recorder {
   }
 
   /**
+   * Asks the host which of `values` (what the ordinary fields of `tabId`
+   * hold, before a screenshot) it would mask in a step of the tab's
+   * session (src/field-mask.js covers those). Resolves to one flag a value,
+   * or null when the tab's session is not known to the host or the host
+   * does not answer within CLASSIFY_WAIT_MS: the screenshot then covers
+   * them all.
+   */
+  classify(tabId, values) {
+    const session = this.sessions.get(tabId);
+    this.classifyRequests += 1;
+    const request = this.classifyRequests;
+    const message = session ? messages.classify(session.id, request, values) : null;
+    if (!message || !this.post(session, message)) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.classifying.delete(request);
+        resolve(null);
+      }, CLASSIFY_WAIT_MS);
+      this.classifying.set(request, { resolve, timer, count: values.length });
+    });
+  }
+
+  /** The host's answer to a classify request. */
+  onClassified({ request, masked }) {
+    const waiting = this.classifying.get(request);
+    if (!waiting) return;
+    this.classifying.delete(request);
+    clearTimeout(waiting.timer);
+    waiting.resolve(masked.length === waiting.count ? masked : null);
+  }
+
+  /**
    * Sends a message about `session` to the host. A session whose host has
    * gone is dropped instead.
    * @returns {boolean} whether the message was sent
@@ -3256,9 +3302,16 @@ export class Recorder {
    * which rejects with a ShotSkipped when the tab is not the one on screen.
    * A recording with redaction off covers nothing.
    */
-  async capture(session) {
+  async capture(session, stale = () => false, { classifyMs } = {}) {
     const { tabId } = session.target;
-    const covered = (take, options) => (session.redact ? this.mask.around(tabId, take, options) : take());
+    const covered = async (take, options) => {
+      if (session.redact) return this.mask.around(tabId, take, { ...options, stale, classifyMs });
+      // Nothing to cover, but a step's screenshot a later step overtook still would show that step's page.
+      if (stale()) throw new FieldsUncovered(OVERTAKEN);
+      const shot = await take();
+      if (stale()) throw new FieldsUncovered(OVERTAKEN);
+      return shot;
+    };
     const visible = () =>
       this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) => covered(take, { waitForPaint: true, required: true }));
     if (session.debuggerFree && !(await this.debuggerForShot(session))) return visible();
@@ -3319,9 +3372,12 @@ export class Recorder {
     if (!wanted()) return;
     const t = Date.now();
     const documentBefore = session.document;
+    // A step's screenshot not yet taken when a later step comes would show that step's page.
+    const stale = label.startsWith('after ') && session.settler ? session.settler.overtaken() : () => false;
     let data;
     try {
-      data = await this.capture(session);
+      // A step's screenshot waits only briefly for the host to say which fields show: those it has not answered for stay covered.
+      data = await this.capture(session, stale, label.startsWith('after ') ? { classifyMs: STEP_CLASSIFY_MS } : {});
     } catch (error) {
       // Without the debugger, the host hears why; with it, the tab is
       // hidden or closing. Either way this screenshot is skipped.

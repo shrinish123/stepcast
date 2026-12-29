@@ -142,6 +142,8 @@ export async function onHostMessage(raw) {
       case 'replay-stop':
         // The host saves no more of the replay: the page stops recording it.
         recorder.stopReplay(message.session);
+      case 'classified':
+        recorder.onClassified(message);
         break;
       case 'report':
         await chrome.storage.local.remove('reportFailed');
@@ -212,6 +214,8 @@ export async function onPopupMessage(message) {
         // The host may still answer its hello: Start waits until it does.
         waiting: host.waiting ? HOST_NOT_ANSWERED : null,
         recording: recorder.recording,
+        // Which recording it is: the popup keeps a title typed for it to it.
+        recordings: [...recorder.sessions.values()].map((session) => session.id).sort(),
         tabs: await recordedTabs(),
         notice: recorder.notice,
         lastReport,

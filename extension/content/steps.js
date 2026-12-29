@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 9;
+  const PROTOCOL = 10;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -130,18 +130,30 @@
     return '';
   }
 
+  /** The test id attribute the page used, and its value: the step's selector names the one it has. */
+  function testId(el) {
+    for (const name of ['data-testid', 'data-test']) {
+      const value = attr(el, name);
+      if (value) return { testid: value, testidAttr: name };
+    }
+    return { testid: '', testidAttr: '' };
+  }
+
   function describe(el) {
-    // Text that was marked when the element got focus does not name it,
-    // even if the page took the mark away since.
+    // An element in an area the app marked gives none of its attributes
+    // away: an id or test id may hold what the mark hides (an email). Text
+    // that was marked when the element got focus does not name it, even if
+    // the page took the mark away since.
     const mark = focusMarks.get(el);
+    const masked = Boolean(mark?.masked) || isMasked(el);
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
       name: mark?.unnamed ? '' : accessibleName(el),
-      testid: attr(el, 'data-testid') || attr(el, 'data-test'),
-      id: attr(el, 'id'),
+      ...(masked ? { testid: '', testidAttr: '' } : testId(el)),
+      id: masked ? '' : attr(el, 'id'),
       inputType: inputType(el),
-      placeholder: mark?.masked || isMasked(el) ? '' : attr(el, 'placeholder'),
+      placeholder: masked ? '' : attr(el, 'placeholder'),
     };
   }
 
@@ -466,9 +478,12 @@
    * The person's Tab key press whose default action (moving focus) may be
    * running now, or null. Focus moved while it is still dispatched (a page's
    * Tab handler calling focus()), after it was cancelled, or once it is over
-   * (a timer) is the page's, not the key's. Known limit: a page that sets
-   * its own tab order so that a plain Tab lands in its field is not told
-   * from a keyboard-only person's password-manager fill.
+   * (a timer) is the page's, not the key's; so is focus that comes with no
+   * sourceCapabilities, which Chrome gives to a script's focus() call (a
+   * page's own timer or task that runs before this one's, a focus handler
+   * that moves focus on). Known limit: a page that rearranges the tab order
+   * during the Tab, so that the browser's own move lands in its field, is
+   * not told from a keyboard-only person's password-manager fill.
    */
   let tabKey = null;
 
@@ -536,8 +551,11 @@
             keyed: false,
             filled: false,
             reported: false,
-            // Reached with Tab, the person's act just before focus came in.
-            byKey: lastFocusKey === acts && tabKey !== null && tabKey.eventPhase === 0 && !tabKey.defaultPrevented,
+            // Reached with Tab, the person's act just before focus came in;
+            // and focus the browser moved, not a script's focus() (which
+            // Chrome sends with no sourceCapabilities). A browser without
+            // them goes by the Tab alone.
+            byKey: lastFocusKey === acts && tabKey !== null && tabKey.eventPhase === 0 && !tabKey.defaultPrevented && (!('sourceCapabilities' in event) || event.sourceCapabilities != null),
             act: ++acts,
           }
         : null;

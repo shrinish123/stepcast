@@ -1059,14 +1059,21 @@ fn stop_recording_sends_its_title_and_description_to_the_host() {
     let paths = Paths::new(tmp.path());
     let tools = Tools::new(paths.clone());
     let stopped = || ControlResponse::Stopped {
+        details: false,
         reports: Vec::new(),
         failed: Vec::new(),
     };
     let host = fake_host(&paths, stopped(), || {});
-    ok(
+    let out = ok(
         &tools,
         "stop_recording",
         json!({"title": " Board is empty ", "description": "No runs.\nNone at all."}),
+    );
+    // The fake host does not say it passed them on, as a host older than the field would not.
+    assert_eq!(
+        out["warning"],
+        json!(crate::cli::record::DETAILS_DROPPED),
+        "{out}"
     );
     assert_eq!(
         host.join().unwrap(),
@@ -1094,6 +1101,7 @@ fn stop_recording_returns_every_stopped_session_with_counts() {
     let host = fake_host(
         &paths,
         ControlResponse::Stopped {
+            details: false,
             reports: vec![
                 paths.session(SESSION).join("report.html").display().to_string(),
                 report.display().to_string(),
@@ -1153,6 +1161,7 @@ fn stop_recording_lists_sessions_saved_without_a_report() {
     let host = fake_host(
         &paths,
         ControlResponse::Stopped {
+            details: false,
             reports: vec![report.display().to_string()],
             failed: vec![failure.clone()],
         },
@@ -1197,6 +1206,7 @@ fn stop_recording_with_no_report_built_returns_a_null_report() {
     let host = fake_host(
         &paths,
         ControlResponse::Stopped {
+            details: false,
             reports: Vec::new(),
             failed: vec![failure],
         },
@@ -1220,6 +1230,7 @@ fn stop_recording_says_a_tab_still_recording_was_not_stopped() {
     let host = fake_host(
         &paths,
         ControlResponse::Stopped {
+            details: false,
             reports: Vec::new(),
             failed: vec![FailedSession {
                 session: SESSION.into(),
@@ -1242,6 +1253,7 @@ fn stop_recording_never_reads_outside_the_sessions_folder() {
     let host = fake_host(
         &paths,
         ControlResponse::Stopped {
+            details: false,
             reports: Vec::new(),
             failed: vec![FailedSession {
                 session: "../outside".into(),
@@ -1398,6 +1410,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
                 role: long.clone(),
                 name: long.clone(),
                 testid: long.clone(),
+                testid_attr: long.clone(),
                 id: long.clone(),
                 placeholder: long.clone(),
                 input_type: long.clone(),
