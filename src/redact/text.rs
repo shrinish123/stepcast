@@ -189,9 +189,7 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             card_windows(bytes, &groups, groups.len(), &mut spans);
         }
     }
-    if bytes.contains(&b'.') || bytes.contains(&b'/') || bytes.contains(&b'%') {
-        dotted_cards(bytes, &mut spans);
-    }
+    dotted_cards(bytes, &mut spans);
     spans
 }
 
@@ -317,11 +315,8 @@ fn card_windows(bytes: &[u8], groups: &[Range<usize>], starts: usize, spans: &mu
         }
         let fraction = is_fraction(bytes, group);
         let len = group.len();
-        if (13..=19).contains(&len) {
-            if !fraction && passes_luhn(bytes, std::slice::from_ref(group)) {
-                add(group.clone());
-            }
-            continue;
+        if (13..=19).contains(&len) && !fraction && passes_luhn(bytes, std::slice::from_ref(group)) {
+            add(group.clone());
         }
         let Some(separator) = separator_after(first).filter(|_| len >= 4) else {
             continue;
@@ -429,24 +424,26 @@ fn dotted_cards(bytes: &[u8], spans: &mut Vec<Range<usize>>) {
         [b'%', b'2', b'F' | b'f', ..] => Some(3),
         _ => None,
     };
-    let mut i = 0;
-    while i + 4 < bytes.len() {
+    // A card's first separator comes after 4 digits: only those are read.
+    for first in 4..bytes.len() {
+        if !matches!(bytes[first], b'.' | b'/' | b'%') {
+            continue;
+        }
+        let i = first - 4;
         let before = i.checked_sub(1).map(|at| bytes[at]);
         let alone = !before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/');
         if !alone || !digits_at(i, 4) || !starts_as_card(&bytes[i..]) {
-            i += 1;
             continue;
         }
-        let Some(len) = separator_at(i + 4) else {
-            i += 1;
+        let Some(len) = separator_at(first) else {
             continue;
         };
-        let separator = &bytes[i + 4..i + 4 + len];
-        for layout in [[4usize, 4, 4, 4], [4, 6, 5, 0]] {
+        let separator = &bytes[first..first + len];
+        for layout in [&[4usize, 4, 4, 4][..], &[4, 6, 5]] {
             let mut at = i;
-            let mut window = Vec::with_capacity(4);
+            let mut window = [0..0, 0..0, 0..0, 0..0];
             let mut fits = true;
-            for (k, &n) in layout.iter().filter(|&&n| n > 0).enumerate() {
+            for (k, &n) in layout.iter().enumerate() {
                 if k > 0 {
                     if bytes.get(at..at + len) != Some(separator) {
                         fits = false;
@@ -458,17 +455,16 @@ fn dotted_cards(bytes: &[u8], spans: &mut Vec<Range<usize>>) {
                     fits = false;
                     break;
                 }
-                window.push(at..at + n);
+                window[k] = at..at + n;
                 at += n;
             }
             let after = bytes.get(at).copied();
             let followed = after.is_some_and(|b| b.is_ascii_digit())
                 || (matches!(after, Some(b'.' | b'/')) && bytes.get(at + 1).is_some_and(u8::is_ascii_digit));
-            if fits && !followed && passes_luhn(bytes, &window) {
+            if fits && !followed && passes_luhn(bytes, &window[..layout.len()]) {
                 add_span(spans, i..at);
             }
         }
-        i += 1;
     }
 }
 
