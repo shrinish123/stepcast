@@ -2238,6 +2238,7 @@ test('a thumbnail link is not named by the length on its badge', () => {
   const page = loadPage();
   const link = el('a', { attrs: { href: '/watch' }, text: '3:46' });
   el('img', { parent: link, attrs: { alt: '' } });
+  el('div', { parent: link, attrs: { role: 'img', 'aria-label': '3 minutes, 46 seconds' } });
   page.fire('click', link);
   assert.deepEqual(names(page), ['']);
 });

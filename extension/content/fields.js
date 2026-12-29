@@ -188,8 +188,8 @@
   const ANY_LANDMARK = LANDMARKS.map(([, selector]) => selector).join(',');
 
   const meaningful = (text, max) => (NO_NAME.test(text ?? '') ? '' : clip(text, max));
-  /** A video's length, as a badge over its thumbnail shows it. */
-  const DURATION = /^\s*\d{1,2}(:\d{2}){1,2}\s*$/;
+  /** A video's length, as a badge over its thumbnail shows or says it. */
+  const DURATION = /^\s*(\d{1,2}(:\d{2}){1,2}|(\d+ (hours?|minutes?|seconds?)(, )?)+)\s*$/i;
 
   /** Whether `el` is a link that goes to a page, such as a product's. */
   function leadsToPage(el) {
@@ -224,7 +224,8 @@
   function iconName(el, max) {
     if (isMasked(el)) return '';
     const title = el.tagName.toLowerCase() === 'svg' ? [...(el.children ?? [])].find((child) => child.tagName.toLowerCase() === 'title') : null;
-    return meaningful(attr(el, 'aria-label') || title?.textContent, max);
+    const said = meaningful(attr(el, 'aria-label') || title?.textContent, max);
+    return DURATION.test(said) ? '' : said;
   }
 
   /**
