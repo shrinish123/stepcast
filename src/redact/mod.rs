@@ -1227,6 +1227,8 @@ impl Redactor {
             let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
             let was = r.aws_event;
             r.aws_event = was || aws;
+            // A console call is read as it came, and masked last.
+            let console = cdp::console_plan(method, params);
             if aws {
                 r.defer_event_aws_words(params, 0);
             }
@@ -1239,6 +1241,11 @@ impl Redactor {
             // AWS pass remembers the secret access key in a worker's text.
             if method == "Log.entryAdded" && verdict == Verdict::Keep {
                 cdp::worker_console_entry(r, params);
+            }
+            if verdict == Verdict::Keep
+                && let Some(console) = console
+            {
+                cdp::late_console_entry(r, method, params, console);
             }
             verdict
         })

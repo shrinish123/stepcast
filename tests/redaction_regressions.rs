@@ -1164,3 +1164,233 @@ fn pr_83_review_6_a_variable_bound_again_to_a_password_is_remembered_as_one() {
         assert_eq!(r.redact_text("x hunter2pass y"), "x [redacted] y", "{query}");
     }
 }
+
+/// #105: the worker console text shapes main showed, each masked, and the
+/// prose beside them that stays shown.
+#[test]
+fn worker_console_shapes_from_issue_105() {
+    let log = |text: &str| {
+        let mut params = json!({"entry": {"source": "worker", "level": "info", "text": text,
+            "url": "http://127.0.0.1:8000/frames/worker.js", "workerId": "FE814BE6C39669ED9B5ABC99EC90106E"}});
+        let _ = Redactor::new().redact_cdp_event("Log.entryAdded", &mut params);
+        params["entry"]["text"].as_str().unwrap().to_string()
+    };
+    let seed = "seed abandon ability able about above absent absorb abstract absurd abuse access accident";
+    for (text, secret) in [
+        ("password !@#$%12^&*( rejected", "12^"),
+        ("password **12** was wrong", "**12**"),
+        ("password ##99## failed again", "##99##"),
+        ("token refreshed abc123def456", "abc123def456"),
+        ("otp sent: 482913", "482913"),
+        ("user %s logged in with password %s ana hunter2", "hunter2"),
+        ("creds ana hunter2", "hunter2"),
+        ("basic YW5hOmh1bnRlcjI=", "YW5h"),
+        ("password,hunter2", "hunter2"),
+        ("code 482913", "482913"),
+        (seed, "abandon"),
+    ] {
+        let out = log(text);
+        assert!(!out.contains(secret), "{text} => {out}");
+        assert!(out.contains(MASK), "{out}");
+    }
+    for text in [
+        "wrong password 3 times",
+        "token refreshed in 250ms",
+        "otp sent to ana",
+        "creds for ana",
+        "basic auth enabled",
+        "password,email,name",
+        "exit code 1234",
+        "seed data loaded",
+    ] {
+        assert_eq!(log(text), text);
+    }
+}
+
+/// Review of #129: ordinary log lines (auth libraries, the AWS SDK, Prisma,
+/// Socket.IO and WebSocket close codes, Next.js, seeding) that main keeps
+/// are kept, in a worker's console text and in a page's console call.
+#[test]
+fn ordinary_worker_lines_from_review_129_are_kept() {
+    for line in include_str!("fixtures/worker_ordinary_lines.txt").lines() {
+        let mut params = json!({"entry": {"source": "worker", "level": "info", "text": line}});
+        let mut redactor = Redactor::new();
+        let _ = redactor.redact_cdp_event("Log.entryAdded", &mut params);
+        assert_eq!(params["entry"]["text"], line);
+        assert_eq!(redactor.count(), 0, "{line}");
+        let out = console(json!([string_arg(line)]));
+        assert_eq!(out["args"][0]["value"], line);
+    }
+}
+
+/// Review of #129: the shapes masked in a worker's console text, in a page's
+/// console call, where each argument is exactly one value.
+#[test]
+fn page_console_shapes_from_review_129() {
+    let call = |args: &[Value]| {
+        let args: Vec<Value> = args
+            .iter()
+            .map(|arg| match arg {
+                Value::String(text) => string_arg(text),
+                Value::Number(n) => json!({"type": "number", "value": n, "description": n.to_string()}),
+                other => other.clone(),
+            })
+            .collect();
+        console(Value::Array(args))
+    };
+    let shown = |out: &Value| -> Vec<String> {
+        out["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| {
+                // An object shows its description, and its preview is
+                // masked with it.
+                let shown = if arg.get("value").is_some() {
+                    &arg["value"]
+                } else {
+                    &arg["description"]
+                };
+                if arg
+                    .get("preview")
+                    .is_some_and(|preview| preview.to_string().contains("hunter2"))
+                {
+                    return "preview shows hunter2".to_string();
+                }
+                shown.as_str().map_or_else(|| shown.to_string(), str::to_string)
+            })
+            .collect()
+    };
+    let seed = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+    for (args, masked) in [
+        (
+            vec![
+                json!("user %s logged in with password %s"),
+                json!("ana"),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                json!("user %o logged in with password %o"),
+                json!("ana"),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![json!("logged in with password %s"), json!("hunter2")],
+            vec![1],
+        ),
+        (
+            vec![json!("password for %s is %s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (
+            vec![json!("Password for user %s: %s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (
+            vec![
+                json!("setting password for %s to %s"),
+                json!("ana"),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![json!("token for %s: %s"), json!("ana"), json!("abc123def456")],
+            vec![2],
+        ),
+        (
+            vec![json!("login %s / %s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (
+            vec![json!("signing in %s:%s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (vec![json!("token refreshed %s"), json!("abc123def456")], vec![1]),
+        (vec![json!("otp sent: %s"), json!(482913)], vec![1]),
+        (vec![json!("otp sent:"), json!(482913)], vec![1]),
+        (vec![json!("token refreshed"), json!("abc123def456")], vec![1]),
+        (vec![json!("creds"), json!("ana"), json!("hunter2")], vec![1, 2]),
+        (vec![json!("code"), json!("482913")], vec![1]),
+        (vec![json!("seed"), json!(seed)], vec![1]),
+        (vec![json!("basic"), json!("YW5hOmh1bnRlcjI=")], vec![1]),
+        // Review of #129, round 2: the call is read as it came, so the
+        // argument main masks after `token` does not hide the token.
+        (
+            vec![json!("token"), json!("refreshed"), json!("abc123def456")],
+            vec![1, 2],
+        ),
+        (
+            vec![json!("authorization:"), json!("Bearer"), json!("abc123def456")],
+            vec![1, 2],
+        ),
+        (vec![json!("Bearer"), json!("abc123def456")], vec![1]),
+        (
+            vec![
+                json!("user %s logged in with password %s"),
+                json!({"type": "object", "className": "Object", "description": "Object",
+                    "preview": {"type": "object", "description": "Object", "overflow": false,
+                        "properties": [{"name": "name", "type": "string", "value": "ana"}]}}),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                json!("creds"),
+                json!({"type": "object", "className": "Array", "description": "Array", "subtype": "array",
+                    "preview": {"type": "object", "description": "Array", "overflow": false, "subtype": "array",
+                        "properties": [{"name": "0", "type": "string", "value": "ana"},
+                            {"name": "1", "type": "string", "value": "hunter2"}]}}),
+            ],
+            vec![1],
+        ),
+    ] {
+        let out = call(&args);
+        let values = shown(&out);
+        for (i, value) in values.iter().enumerate() {
+            if masked.contains(&i) {
+                // A string, a number or an object without a preview masked
+                // whole; an object's preview masked where it showed it.
+                let object = args[i].get("preview").is_some();
+                assert!(
+                    value == MASK || (object && value != "preview shows hunter2"),
+                    "{args:?} => {values:?}"
+                );
+            } else {
+                assert_ne!(value, MASK, "{args:?} => {values:?}");
+            }
+        }
+    }
+    for args in [
+        vec![json!("the user reset their password %s"), json!("failed")],
+        vec![json!("token refreshed in %s"), json!("250ms")],
+        vec![json!("token refreshed"), json!("250ms")],
+        vec![
+            json!("user %s logged in from %s"),
+            json!("ana"),
+            json!("10.0.0.1"),
+        ],
+        vec![json!("close code"), json!(1006)],
+        vec![json!("creds"), json!("provider"), json!("aws_sso")],
+        vec![json!("seed"), json!("data for every user")],
+        vec![json!("basic"), json!("auth")],
+        vec![json!("[auth] code 1006 abnormal closure")],
+        vec![json!("Your code 2048 lines long")],
+        vec![json!("token fetched 2001")],
+        vec![json!(
+            "InvalidSignatureException: Signature expired: 20261228T101500Z"
+        )],
+    ] {
+        let out = call(&args);
+        assert!(
+            !shown(&out).iter().any(|value| value == MASK),
+            "{args:?} => {out}"
+        );
+    }
+}

@@ -1,0 +1,191 @@
+[auth] token refreshed in 182ms
+[auth] token expires in 3599s
+[auth] token ttl: 3600
+[auth] token exp: 1798339153 iat: 1798335553
+[auth] token alg: RS256 kid: 2026-12-key
+[auth] token iss: https://login.example.com/ aud: api://default
+[auth] token signed RS256
+[auth] token validated v2 endpoint
+[auth] id token decoded, sub: auth0|65a1
+[auth] access token length: 1184
+[auth] token size: 2048 bytes
+[auth] token version: 2.0
+[auth] token source: localStorage
+[auth] token provider: okta_v2
+[auth] token refreshed 1.5s before expiry
+[auth] token refreshed x2 in a row
+[auth] token refreshed #3
+[auth] token fetched 1.2KB
+[auth] token received HTTP/1.1 200
+[auth] token cached until 2026-12-28T10:00:00Z
+[auth] token issued v2
+[auth] password length: 12
+[auth] password policy: min8 upper1 digit1
+[auth] password strength: 3/4
+[auth] password attempts: 1024 total today
+[auth] password hashed bcrypt cost 10
+[auth] otp sent to +91******3210
+[auth] otp sent via sms in 1.2s
+[auth] otp expired after 300s
+[auth] otp length: 6
+[auth] pin length: 4
+[ws] code 1006 abnormal closure, reconnecting
+code 1001: going away
+code: 10061 connection refused
+the code 1234 is deprecated, use 5678
+new code 2048 deployed to prod
+code 4096 bytes written
+code 2026 release notes
+Error code 1234: rate limited
+WebSocket closed with code 1006
+[msal] credentials provider aws_sso
+[aws-sdk] credentials provider: fromCognitoIdentityPool
+[aws-sdk] credentials file ~/.aws/credentials not found
+[aws-sdk] credentials region us-east-1
+[aws-sdk] credentials profile prod-eu
+[aws-sdk] credentials chain #3 resolved
+[aws-sdk] credentials source env_vars
+[aws-sdk] credentials loaded from cache
+[aws-sdk] credentials expire 2026-12-28T11:00:00Z
+creds cache v2 hit
+cred helper git-credential-osxkeychain
+credentials type oauth2
+credentials manager v2.1 ready
+credentials loader 1.2.3
+creds store /tmp/creds.json
+seed data for every user and order from the main table now again
+seed users from the fixture file then start the app and run tests
+Seed accounts created for every tenant with default roles and sample orders today
+seed products into the local cache before the first sync runs each night
+seed loaded 12 users
+seed: 42
+seeding database...
+db seed complete in 340ms
+columns: id,name,password,created_at
+fields: email,password,password_confirmation
+headers: authorization,content-type,x_request_id
+password,8
+otp,6
+pin,4
+token,1,2,3
+secret,42
+token_type,bearer
+scope,openid profile
+user %s logged in from %s ana 10.0.0.1
+password reset requested for %s ana@x.test
+token refreshed for %s in %dms ana 120
+session created sess_abc
+secret updated v3
+key generated RSA-2048
+key rotated kid-2026-12
+password hint: dog's name
+token audience: api.example.com
+[firebase] auth/id-token-expired
+[firebase] token refreshed at 10:00:00
+[supabase] session refreshed: expires_at=1798339153
+[sw] token refresh scheduled in 300 s
+[sw] cache hit /api/token
+password changed successfully
+password changed 2 days ago
+token expired: please sign in again
+otp sent: check your phone
+code 42
+@aws-sdk/credential-provider-node - defaultProvider::fromEnv WARNING: Multiple credential sources detected
+Token is expired. To refresh this SSO session run 'aws sso login' with the corresponding profile.
+The SSO session associated with this profile has expired or is otherwise invalid. To refresh this SSO session run aws sso login with the corresponding profile.
+[AWS s3 200 0.231s 0 retries] getObject({ Bucket: 'assets-prod', Key: 'img/logo-2048.png' })
+ExpiredTokenException: The security token included in the request is expired
+credentials expire at 2026-12-29T10:15:00.000Z, refreshing 300000 ms early
+AWS SDK region us-east-1 retryMode standard maxAttempts 3
+Unable to locate credentials. You can configure credentials by running "aws configure".
+signing request with SigV4 for service execute-api region eu-west-1
+cognito: user pool us-east-1_Ab12Cd34E client 5abc123def4567890 initialized
+CognitoIdentityServiceProvider: CodeMismatchException: Invalid verification code provided, please try again.
+CognitoIdentityServiceProvider: ExpiredCodeException: Invalid code provided, please request a code again.
+NotAuthorizedException: Incorrect username or password.
+Auth0: login required
+auth0-spa-js: getTokenSilently failed: login_required
+Auth0Client: cache location memory, useRefreshTokens true
+auth0 Callback URL mismatch. The provided redirect_uri is not in the list of allowed callback URLs.
+[auth0] token refreshed in 412ms
+[auth0] token refreshed for 3 tabs
+auth0 Error: Missing Refresh Token (audience: 'https://api.example.test', scope: 'openid profile email offline_access')
+Grant type 'authorization_code' not allowed for the client.
+Unknown or invalid refresh token.
+auth0 checkSession: timeout after 60000ms
+Firebase: Error (auth/invalid-credential).
+Firebase: Error (auth/wrong-password).
+Firebase: Error (auth/too-many-requests).
+Firebase: Password should be at least 6 characters (auth/weak-password).
+[2026-12-28T10:15:00.123Z]  @firebase/firestore: Firestore (10.7.1): Could not reach Cloud Firestore backend. Connection failed 1 times.
+Firebase App named '[DEFAULT]' already exists with different options or config (app/duplicate-app).
+FirebaseError: Missing or insufficient permissions.
+firebase messaging: token refreshed, subscribing to topic news
+onIdTokenChanged: token refreshed for uid 7f3a9c
+reCAPTCHA verifier rendered, widget id 0
+SMS code sent to +1 555-0100
+auth/invalid-verification-code
+prisma:info Starting a postgresql pool with 9 connections.
+prisma:query SELECT "public"."User"."id", "public"."User"."email", "public"."User"."password" FROM "public"."User" WHERE "public"."User"."email" = $1 LIMIT $2 OFFSET $3
+prisma:query INSERT INTO "public"."Session" ("token","userId","expires") VALUES ($1,$2,$3) RETURNING "public"."Session"."id"
+prisma:warn Prisma Client could not find its schema.prisma file
+PrismaClientKnownRequestError: Unique constraint failed on the fields: (`email`)
+Invalid `prisma.user.findUnique()` invocation: Argument `where` of type UserWhereUniqueInput needs at least one of `id` or `email` arguments.
+prisma:info Accelerate cache hit, ttl 60 swr 60
+Error code P2002 unique constraint failed
+error code P1001: Can't reach database server at `db.internal:5432`
+prisma migrate: Applying migration `20261201120000_add_password_reset_token`
+The table `public.PasswordResetToken` does not exist in the current database.
+prisma:query SELECT 1
+prisma generate: Generated Prisma Client (v5.22.0) to ./node_modules/@prisma/client in 152ms
+socket.io-client:manager opening https://rt.example.test +0ms
+socket.io-client:manager connect attempt will timeout after 20000 +3ms
+socket.io-client:socket transport is open - connecting +12ms
+socket.io-client:socket emitting packet with ack id 3 +1ms
+socket.io-client:manager reconnect attempt error +5s
+socket.io:server incoming connection with id 3qy7gYk0b7Dz2PaQAAAB +0ms
+socket.io:socket socket closed due to transport close +2s
+engine.io-client:socket socket receive: type "ping", data "undefined" +25s
+engine:ws received "2probe" +1ms
+socket.io auth middleware: token missing
+socket.io connect_error: invalid credentials
+Socket disconnected with code 1006 abnormal closure
+WebSocket connection closed: code 1000 reason normal
+socket.io-parser encoded {"type":2,"nsp":"/","data":["login",{"user":"ana"}]} as 2["login",{"user":"ana"}] +0ms
+Next.js 15.1.0 - Local: http://localhost:3000
+ ✓ Compiled /login in 1834ms (912 modules)
+ ✓ Compiled /api/auth/[...nextauth] in 412ms (204 modules)
+ ○ Compiling /reset-password ...
+ GET /api/auth/session 200 in 23ms
+ POST /api/auth/callback/credentials 401 in 88ms
+[next-auth][warn][NEXTAUTH_URL] https://next-auth.js.org/warnings#nextauth_url
+[next-auth][error][CLIENT_FETCH_ERROR] Unexpected token '<', "<!DOCTYPE "... is not valid JSON
+[next-auth][debug][adapter_getSessionAndUser] { args: [ 'e3b0c442' ] }
+[next-auth][debug][CREATE_STATE] { value: 'kT9xQ2', maxAge: 900 }
+Warning: Each child in a list should have a unique "key" prop.
+Warning: Prop `className` did not match. Server: "token-input" Client: "token-input active"
+Fast Refresh had to perform a full reload due to a runtime error.
+ ⚠ Invalid next.config.js options detected: 'experimental.serverActions'
+Error: NEXT_REDIRECT
+[HMR] connected
+Middleware matched /dashboard, redirecting to /login?callbackUrl=%2Fdashboard
+next-auth session token refreshed, expires 2026-12-29T10:15:00Z
+service worker: precached 48 files, 2048 KB
+workbox Precaching 12 files.
+workbox Router is responding to: /login
+[vite] hmr update /src/pages/Login.tsx
+seed: created 50 users and 200 orders in 3.2s
+seed users: 50
+seed completed for tenant acme in 812ms
+seeding database with fixture users.json
+Running seed command `ts-node prisma/seed.ts` ...
+The seed command has been executed.
+login form submitted for ana@example.test
+login attempt 2 of 5 failed
+password reset email sent to ana@example.test
+password strength: 3 of 4
+password must contain at least 1 digit
+code coverage 87.5% lines 1204 of 1376
+exit code 137 (out of memory)
+basic plan selected, seats 5
+auth state changed: signed in as ana

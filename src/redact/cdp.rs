@@ -244,6 +244,638 @@ fn console_args(r: &mut Redactor, args: &mut [Value]) {
     }
 }
 
+/// What [`late_console_entry`] masks in a console call, read before any
+/// pass changed it ([`console_plan`]).
+pub(super) struct ConsolePlan {
+    args: Vec<ArgPlan>,
+}
+
+/// What [`late_console_entry`] masks in one argument.
+#[derive(Default)]
+struct ArgPlan {
+    /// The string as it was read, and the spans of it to mask.
+    read: Option<String>,
+    spans: Vec<Range<usize>>,
+    /// The properties of its preview whose values to mask.
+    properties: Vec<usize>,
+    /// All of it (a number, or an object without a preview).
+    whole: bool,
+}
+
+/// Reads a console call (`Runtime.consoleAPICalled`, or `Log.entryAdded`
+/// with arguments) as it came, before any pass changed it, for
+/// [`late_console_entry`].
+pub(super) fn console_plan(method: &str, params: &Value) -> Option<ConsolePlan> {
+    let args = match method {
+        "Runtime.consoleAPICalled" => params.get("args"),
+        "Log.entryAdded" => params.get("entry").and_then(|entry| entry.get("args")),
+        _ => None,
+    }?
+    .as_array()?;
+    if args.is_empty() || !may_hold_a_shape(args) {
+        return None;
+    }
+    plan_console_args(args)
+}
+
+/// [`console_plan`] without the filter before it.
+fn plan_console_args(args: &[Value]) -> Option<ConsolePlan> {
+    let mut plan: Vec<ArgPlan> = args.iter().map(|_| ArgPlan::default()).collect();
+    let mut any = false;
+    // Without a preview's properties, both readings are the same text.
+    let properties = args
+        .iter()
+        .any(|arg| arg.pointer("/preview/properties").is_some());
+    for named in [true, false].into_iter().take(if properties { 2 } else { 1 }) {
+        let (text, parts) = render_console_call(args, named);
+        let spans = worker_console_spans(&text, false);
+        // Both are in order: each part is met by the spans from where the
+        // part before left off.
+        let mut first = 0;
+        for part in &parts {
+            while first < spans.len() && spans[first].end <= part.range.start {
+                first += 1;
+            }
+            for span in spans[first..]
+                .iter()
+                .take_while(|span| span.start < part.range.end)
+            {
+                any = true;
+                let arg = &mut plan[part.arg];
+                match part.kind {
+                    PartKind::String => {
+                        let from = span.start.max(part.range.start) - part.range.start;
+                        let to = span.end.min(part.range.end) - part.range.start;
+                        arg.spans.push(from..to);
+                    }
+                    PartKind::Property(k) => arg.properties.push(k),
+                    PartKind::Whole => arg.whole = true,
+                }
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    // Only a string with spans to mask is kept as it was read.
+    for (arg, plan) in args.iter().zip(&mut plan) {
+        if !plan.spans.is_empty() {
+            plan.read = string_arg(arg).map(str::to_string);
+        }
+    }
+    Some(ConsolePlan { args: plan })
+}
+
+/// Words a shape [`console_plan`] reads without a secret's name before
+/// them: [`shaped_values`] (`basic`, `bearer`, `seed`, `phrase`), the user
+/// and password pairs of [`credentials`], [`joined_credentials`] and
+/// [`pairs_a_user_and_password`] (`cred`, `login`, `logon`, `signin`, and
+/// `logging` of `logging in`). `auth` and `code` are secrets' name stems
+/// already ([`rules::secret_name_stems`]).
+const SHAPE_WORDS: [&str; 9] = [
+    "basic", "bearer", "seed", "phrase", "cred", "login", "logon", "signin", "logging",
+];
+
+/// The second words of two-word names, read with the word before them
+/// ([`reads_with_word_before`], `API key`, `card number`, `seed phrase`)
+/// and of [`pairs_a_user_and_password`] (`sign in`): the filter joins them
+/// to the word before, as names are compared.
+const JOINED_WORDS: [&str; 7] = ["key", "code", "number", "no", "id", "phrase", "in"];
+
+/// The words [`may_hold_a_shape`] looks for: secrets' name stems and
+/// [`SHAPE_WORDS`], without those that hold another (`password` holds
+/// `pass`), which a match of the shorter one makes unneeded.
+static SHAPE_TRIGGERS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
+    let words: std::collections::BTreeSet<&str> = rules::secret_name_stems().chain(SHAPE_WORDS).collect();
+    let needed: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|word| !words.iter().any(|other| other != word && word.contains(other)))
+        .collect();
+    aho_corasick::AhoCorasick::new(needed).expect("the words form a valid automaton")
+});
+
+/// Whether a console call has a word in it that a shape [`console_plan`]
+/// reads needs ([`SHAPE_TRIGGERS`]): most calls have none, and are not read
+/// again. Each piece [`render_console_call`] renders ([`for_each_shown`]) is
+/// written as names are compared: in lowercase, without `-`, `_`, `.`, `[`
+/// and `]`, percent-encoding decoded, and with the space before a
+/// [`JOINED_WORDS`] word left out (`API key` is `apikey`). Other spaces, and
+/// a boundary between pieces, are kept, so no name is made of two words
+/// that no shape reads as one.
+fn may_hold_a_shape(args: &[Value]) -> bool {
+    thread_local! {
+        static TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    TEXT.with(|text| {
+        let mut text = text.borrow_mut();
+        text.clear();
+        for arg in args {
+            for_each_shown(arg, &mut |piece, _| {
+                write_as_names(piece, &mut text);
+                if piece.contains('%') {
+                    text.push('\n');
+                    write_as_names(&rules::percent_decode(piece), &mut text);
+                }
+                text.push('\n');
+            });
+        }
+        SHAPE_TRIGGERS.is_match(text.as_str())
+    })
+}
+
+/// Writes `piece` as [`may_hold_a_shape`] compares it.
+fn write_as_names(piece: &str, text: &mut String) {
+    let joined = |rest: &str| {
+        let word = rest
+            .trim_start()
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        JOINED_WORDS.iter().any(|known| word.eq_ignore_ascii_case(known))
+    };
+    if piece.is_ascii() {
+        let bytes = piece.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let b = bytes[at];
+            if b.is_ascii_whitespace() || b == 0x0b {
+                // A run of spaces: one kept, or none before a joined word.
+                let mut end = at;
+                while end < bytes.len() && (bytes[end].is_ascii_whitespace() || bytes[end] == 0x0b) {
+                    end += 1;
+                }
+                if !joined(&piece[end..]) {
+                    text.push(' ');
+                }
+                at = end;
+                continue;
+            }
+            if !matches!(b, b'-' | b'_' | b'.' | b'[' | b']') {
+                text.push(char::from(b.to_ascii_lowercase()));
+            }
+            at += 1;
+        }
+        return;
+    }
+    let mut chars = piece.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        if c.is_whitespace() {
+            while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
+            let end = chars.peek().map_or(piece.len(), |&(end, _)| end);
+            if !joined(&piece[end..]) {
+                text.push(' ');
+            }
+        } else if !matches!(c, '-' | '_' | '.' | '[' | ']') {
+            text.extend(c.to_lowercase());
+        }
+    }
+}
+
+/// What a console argument shows, piece by piece, as [`render_console_call`]
+/// renders it and [`may_hold_a_shape`] reads it: a string as it is; an
+/// object's preview as each property's name and value (`Some(k)` for the
+/// value of the `k`th), or its description without properties; anything
+/// else as its `unserializableValue`, `description` or `value`.
+fn for_each_shown(arg: &Value, f: &mut dyn FnMut(&str, Shown)) {
+    if let Some(string) = string_arg(arg) {
+        f(string, Shown::String);
+        return;
+    }
+    if let Some(preview) = arg.get("preview") {
+        match preview.get("properties").and_then(Value::as_array) {
+            Some(properties) => {
+                for (k, property) in properties.iter().enumerate() {
+                    f(
+                        property.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        Shown::Name,
+                    );
+                    let value = property.get("value");
+                    let value = value.map_or_else(String::new, |value| {
+                        value.as_str().map_or_else(|| value.to_string(), str::to_string)
+                    });
+                    let string = property.get("type").and_then(Value::as_str) == Some("string");
+                    f(&value, Shown::Value(k, string));
+                }
+            }
+            None => {
+                if let Some(description) = preview.get("description").and_then(Value::as_str) {
+                    f(description, Shown::Whole);
+                }
+            }
+        }
+        return;
+    }
+    let shown = ["unserializableValue", "description", "value"]
+        .iter()
+        .find_map(|field| arg.get(*field));
+    if let Some(shown) = shown {
+        match shown.as_str() {
+            Some(shown) => f(shown, Shown::Whole),
+            None => f(&shown.to_string(), Shown::Whole),
+        }
+    }
+}
+
+/// What a piece [`for_each_shown`] gives is of its argument.
+#[derive(Clone, Copy)]
+enum Shown {
+    String,
+    Name,
+    /// The value of the `k`th property, and whether it is a string.
+    Value(usize, bool),
+    Whole,
+}
+
+/// Masks, in a console call as every other pass left it, what the shapes
+/// read in a worker's console text without a secret's name right before
+/// the value ([`worker_console_spans`]) mask in it: the call
+/// is read as the text Chrome copies a worker's call into (the format string
+/// as it is, then each argument, joined by spaces), once with objects shown
+/// as their properties' names and values (`{password: 'hunter2'}`) and once
+/// as their values alone (`ana hunter2`), arrays as their items. What a
+/// span covers in a string argument is masked in it; an object or a number
+/// with any of it masked is masked whole. Run last, as
+/// [`worker_console_entry`] is, and what it masks is not remembered, so the
+/// passes that remember see what they saw without it. The call is read as
+/// it came ([`console_plan`]): what a pass masked before (`console.log("token",
+/// "refreshed", t)` masks `refreshed`) does not hide the rest of it.
+pub(super) fn late_console_entry(r: &mut Redactor, method: &str, params: &mut Value, plan: ConsolePlan) {
+    let args = match method {
+        "Runtime.consoleAPICalled" => params.get_mut("args"),
+        "Log.entryAdded" => params.get_mut("entry").and_then(|entry| entry.get_mut("args")),
+        _ => None,
+    };
+    let Some(Value::Array(args)) = args else { return };
+    for (arg, plan) in args.iter_mut().zip(plan.args) {
+        if plan.whole {
+            let Value::Object(fields) = arg else { continue };
+            for (field, value) in fields.iter_mut() {
+                match field.as_str() {
+                    "value" | "description" | "unserializableValue" => r.mask_leaf(value, Recall::Never),
+                    "preview" => r.mask_preview(value, Recall::Never),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if !plan.properties.is_empty()
+            && let Some(Value::Array(properties)) = arg.pointer_mut("/preview/properties")
+        {
+            for k in plan.properties {
+                if let Some(value) = properties
+                    .get_mut(k)
+                    .and_then(|property| property.get_mut("value"))
+                {
+                    r.mask_leaf(value, Recall::Never);
+                }
+            }
+        }
+        let (Some(read), false) = (plan.read, plan.spans.is_empty()) else {
+            continue;
+        };
+        let Some(Value::String(value)) = arg.get_mut("value") else {
+            continue;
+        };
+        let mut spans = plan.spans;
+        spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+        for span in spans {
+            match merged.last_mut() {
+                Some(previous) if span.start <= previous.end => previous.end = previous.end.max(span.end),
+                _ => merged.push(span),
+            }
+        }
+        // Where a pass changed the string since it was read, it is the read
+        // string with stretches masked: its pieces between masks are found
+        // in the read string in order, and a span is masked where it falls
+        // in them. What falls in a mask is masked already. A string changed
+        // otherwise is masked whole.
+        let Some(pieces) = aligned_pieces(&read, value) else {
+            *value = r.mask_as(value, Recall::Never);
+            continue;
+        };
+        let mut masked = String::with_capacity(value.len());
+        let mut copied = 0;
+        let mut piece = 0;
+        for span in merged {
+            while piece < pieces.len() && pieces[piece].0.end <= span.start {
+                piece += 1;
+            }
+            let mut k = piece;
+            while k < pieces.len() && pieces[k].0.start < span.end {
+                let (in_read, in_value) = &pieces[k];
+                let from = span.start.max(in_read.start) - in_read.start + in_value.start;
+                let to = span.end.min(in_read.end) - in_read.start + in_value.start;
+                if from < to && from >= copied {
+                    masked.push_str(&value[copied..from]);
+                    masked.push_str(&r.mask_as(&value[from..to], Recall::Never));
+                    copied = to;
+                }
+                k += 1;
+            }
+        }
+        masked.push_str(&value[copied..]);
+        *value = masked;
+    }
+}
+
+/// How `now`, a string a pass may have masked stretches of since it was
+/// `read`, lines up with it: each piece of `now` between masks, where it is
+/// in `read` and in `now`, found in order (the first at the start, the last
+/// at the end). `None` if `now` is not `read` with stretches masked.
+fn aligned_pieces(read: &str, now: &str) -> Option<Vec<(Range<usize>, Range<usize>)>> {
+    if read == now {
+        return Some(vec![(0..read.len(), 0..now.len())]);
+    }
+    // A mask written in the string as it came cannot be told from one a
+    // pass put there.
+    if read.contains(MASK) {
+        return None;
+    }
+    let pieces: Vec<&str> = now.split(MASK).collect();
+    let last = pieces.len() - 1;
+    // Where each piece starts in `read`, placed as far left as it goes...
+    let mut leftmost = Vec::with_capacity(pieces.len());
+    let mut in_read = 0;
+    for (k, piece) in pieces.iter().enumerate() {
+        let at = if k == 0 {
+            read.starts_with(piece).then_some(0)?
+        } else if k == last {
+            let at = read.len().checked_sub(piece.len())?;
+            (at >= in_read && read.is_char_boundary(at) && read[at..] == **piece).then_some(at)?
+        } else {
+            in_read + read[in_read..].find(piece)?
+        };
+        leftmost.push(at);
+        in_read = at + piece.len();
+    }
+    // ...and as far right. A piece that could be in two places (its text is
+    // also inside a stretch a pass masked) is not known to be in either:
+    // the string is then masked whole, as one not lined up at all.
+    let mut limit = read.len();
+    for (k, piece) in pieces.iter().enumerate().rev() {
+        // Between two masks with nothing between them: no text to place.
+        if piece.is_empty() && k != 0 && k != last {
+            continue;
+        }
+        let at = if k == last {
+            limit - piece.len()
+        } else if k == 0 {
+            0
+        } else {
+            read[..limit].rfind(piece)?
+        };
+        if at != leftmost[k] {
+            return None;
+        }
+        limit = at;
+    }
+    let mut in_now = 0;
+    let mut aligned = Vec::with_capacity(pieces.len());
+    for (piece, at) in pieces.iter().zip(leftmost) {
+        if !piece.is_empty() {
+            aligned.push((at..at + piece.len(), in_now..in_now + piece.len()));
+        }
+        in_now += piece.len() + MASK.len();
+    }
+    Some(aligned)
+}
+
+/// Where an argument is in the text a console call is read as.
+struct ArgPart {
+    arg: usize,
+    range: Range<usize>,
+    kind: PartKind,
+}
+
+/// What of an argument a part of the text shows.
+#[derive(Clone, Copy)]
+enum PartKind {
+    /// A string argument, as it is.
+    String,
+    /// The value of the `k`th property of its preview.
+    Property(usize),
+    /// All of it: a number, or an object without a preview.
+    Whole,
+}
+
+/// A console call as one text, its arguments joined by spaces: a string as
+/// it is, a number or other value as Chrome shows it, an object as its
+/// preview, with its properties' names (`{user: 'ana', password:
+/// 'hunter2'}`) or without (`ana hunter2`), an array as its items. The
+/// pieces are those of [`for_each_shown`], which the filter before reads.
+fn render_console_call(args: &[Value], named: bool) -> (String, Vec<ArgPart>) {
+    let mut text = String::new();
+    let mut parts = Vec::with_capacity(args.len());
+    for (at, arg) in args.iter().enumerate() {
+        if at > 0 {
+            text.push(' ');
+        }
+        let array = arg.pointer("/preview/subtype").and_then(Value::as_str) == Some("array");
+        let named = named && !array;
+        let properties = arg.pointer("/preview/properties").is_some();
+        if named && properties {
+            text.push('{');
+        }
+        let mut first = true;
+        for_each_shown(arg, &mut |piece, shown| match shown {
+            Shown::String | Shown::Whole => {
+                let from = text.len();
+                text.push_str(piece);
+                let kind = if matches!(shown, Shown::String) {
+                    PartKind::String
+                } else {
+                    PartKind::Whole
+                };
+                parts.push(ArgPart {
+                    arg: at,
+                    range: from..text.len(),
+                    kind,
+                });
+            }
+            Shown::Name => {
+                if !first {
+                    text.push_str(if named { ", " } else { " " });
+                }
+                first = false;
+                if named {
+                    text.push_str(piece);
+                    text.push_str(": ");
+                }
+            }
+            Shown::Value(k, string) => {
+                let quoted = named && string;
+                if quoted {
+                    text.push('\'');
+                }
+                let from = text.len();
+                text.push_str(piece);
+                parts.push(ArgPart {
+                    arg: at,
+                    range: from..text.len(),
+                    kind: PartKind::Property(k),
+                });
+                if quoted {
+                    text.push('\'');
+                }
+            }
+        });
+        if named && properties {
+            text.push('}');
+        }
+    }
+    (text, parts)
+}
+
+/// How an argument must read to be the value a label names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgShape {
+    /// Four to eight digits, a one-time code (`your code is %d`).
+    Code,
+    /// Anything shown.
+    Any,
+    /// Not a single plain word (`failed` after `reset password %s`).
+    NotPlain,
+    /// A secret's shape ([`has_a_secrets_shape`]).
+    Secret,
+}
+
+/// How the argument of the `k`th placeholder of a format string must read to
+/// be a value its text labels, where [`secret_named_at_end`] does not read a
+/// label (`segments` are the texts before each placeholder): after a
+/// secret's name that ends longer prose (`user %s logged in with password
+/// %s`), not a plain word; after a word that says what happened to it
+/// (`token refreshed %s`), a secret's shape; after `for` and the user
+/// (`password for %s is %s`), not a plain word; and the second of a user and
+/// password (`login %s / %s`), anything.
+fn placeholder_shape(segments: &[&str], k: usize) -> Option<ArgShape> {
+    let segment = segments[k];
+    let before = k.checked_sub(1).map(|k| segments[k]);
+    if secret_named_at_end(segment).is_some() {
+        None
+    } else if secret_named_last(segment).is_some() {
+        Some(ArgShape::NotPlain)
+    } else if ends_with_what_happened(segment) {
+        Some(ArgShape::Secret)
+    } else if before.is_some_and(|before| names_for_a_user(before, segment)) {
+        Some(ArgShape::NotPlain)
+    } else if before.is_some_and(|before| pairs_a_user_and_password(before, segment)) {
+        Some(ArgShape::Any)
+    } else if names_a_code(segment) {
+        Some(ArgShape::Code)
+    } else {
+        None
+    }
+}
+
+/// Whether a value is four to eight digits, as a one-time code or a PIN is.
+fn is_code_digits(value: &str) -> bool {
+    (4..=8).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether a word of a worker's console text reads as `shape`.
+fn word_reads_as(word: &ArgWord, shape: ArgShape) -> bool {
+    word.readable()
+        && !is_next_label(word.word)
+        && match shape {
+            ArgShape::Any => true,
+            ArgShape::NotPlain => !word.plain,
+            ArgShape::Secret => has_a_secrets_shape(word),
+            ArgShape::Code => is_code_digits(word.inner),
+        }
+}
+
+/// Whether a piece of console text ends with a secret's name and a word
+/// that says what happened to it (`token refreshed`, `otp sent:`, `token
+/// was refreshed`), as [`value_a_word_away`] reads one.
+fn ends_with_what_happened(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().rev().take(3).collect();
+    let Some(&label) = words.first() else { return false };
+    if !(says_what_happened(label.trim_end_matches(',')) || labels_after_a_name(label)) {
+        return false;
+    }
+    let name_at = if words
+        .get(1)
+        .is_some_and(|word| ["was", "is", "been"].contains(&word.to_ascii_lowercase().as_str()))
+    {
+        2
+    } else {
+        1
+    };
+    words.get(name_at).is_some_and(|word| {
+        name_in_word(word).is_some_and(|name| {
+            rules::is_sensitive_key(name, KeyContext::Data) && rules::prose_rule(name) != ProseRule::Never
+        })
+    })
+}
+
+/// Whether the text between two placeholders reads `is`, `was`, `:`, `=`,
+/// `to` or `->`, after a secret's name and `for` (and a word) before the
+/// first: `password for %s is %s`, `Password for user %s: %s`, `setting
+/// password for %s to %s`.
+fn names_for_a_user(before: &str, between: &str) -> bool {
+    let between = between.trim();
+    if !["is", "was", ":", "=", "to", "->"]
+        .iter()
+        .any(|known| between.eq_ignore_ascii_case(known))
+    {
+        return false;
+    }
+    let words: Vec<&str> = before.split_whitespace().rev().take(3).collect();
+    let name = |word: Option<&&str>| {
+        word.and_then(|word| name_in_word(word))
+            .is_some_and(|name| rules::is_sensitive_key(name, KeyContext::Data))
+    };
+    let is_for = |word: Option<&&str>| word.is_some_and(|word| word.eq_ignore_ascii_case("for"));
+    (is_for(words.first()) && name(words.get(1))) || (is_for(words.get(1)) && name(words.get(2)))
+}
+
+/// Whether two placeholders read as a user and a password: `/`, `:` or
+/// nothing between them, after `login`, `signing in`, `auth` or `creds`
+/// (`login %s / %s`, `signing in %s:%s`).
+fn pairs_a_user_and_password(before: &str, between: &str) -> bool {
+    const LOGINS: [&str; 10] = [
+        "login",
+        "logon",
+        "signin",
+        "sign in",
+        "signing in",
+        "logging in",
+        "auth",
+        "creds",
+        "cred",
+        "credentials",
+    ];
+    let before = before.trim_end().to_ascii_lowercase();
+    ["/", ":", ""].contains(&between.trim())
+        && LOGINS.iter().any(|login| {
+            before
+                .strip_suffix(login)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with(char::is_whitespace))
+        })
+}
+
+/// Whether a console argument names a one-time code: `code`, `code:`, or
+/// `code` after a word that says so (`your code`, `mfa code is`).
+fn names_a_code(text: &str) -> bool {
+    let mut words: Vec<&str> = text.split_whitespace().rev().map(bare_label).collect();
+    let verb = words
+        .first()
+        .is_some_and(|word| ["is", "was"].contains(&word.to_ascii_lowercase().as_str()));
+    if verb {
+        words.remove(0);
+    }
+    match words.as_slice() {
+        [code] => code.eq_ignore_ascii_case("code"),
+        [code, before, ..] => {
+            code.eq_ignore_ascii_case("code")
+                && (names_a_one_time_code(before) || (verb && !names_another_code(before)))
+        }
+        [] => false,
+    }
+}
+
 /// Masks, in a worker's `Log.entryAdded` text as every other pass left it,
 /// the console arguments that are the values of secrets named before them
 /// ([`worker_console_text`]). [`Redactor::redact_cdp_event`] runs it last,
@@ -290,6 +922,13 @@ pub(super) fn worker_console_entry(r: &mut Redactor, params: &mut Value) {
 ///   token, a number, symbols) is masked wherever it is. A phrase
 ///   (`mnemonic`) runs to the end of the text, but after a bare name only if
 ///   it is not plain words or is as long as a wallet's (12 words or more).
+///   After a label, a passphrase's plain words run to the end of the clause
+///   (`secret: correct horse battery staple`).
+/// - Values a name does not label right before them, told by their shape and
+///   the words around them ([`shaped_values`]): `token refreshed abc123…`,
+///   `creds ana hunter2`, `code 482913`, `seed abandon ability …`, `basic
+///   YW5h…`, `password 'sunshine' for ana`; and an array's items
+///   (`password,hunter2`).
 ///
 /// A word that is itself a secret's name, an ordinary word or a JavaScript
 /// literal (`undefined`, `null`, `true`) is never a value, and a mask
@@ -304,6 +943,32 @@ pub(super) fn worker_console_entry(r: &mut Redactor, params: &mut Value) {
 /// pass would have learned and masked the whole of it (`hunter2` of
 /// `hunter2.`). Returns the masked text, or `None` if nothing was masked.
 fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
+    let merged = worker_console_spans(text, true);
+    if merged.is_empty() {
+        return None;
+    }
+    let mut masked = String::with_capacity(text.len());
+    let mut copied = 0;
+    for span in merged {
+        let secret = &text[span.clone()];
+        if secret.is_empty() || super::is_masked(secret) {
+            continue;
+        }
+        masked.push_str(&text[copied..span.start]);
+        masked.push_str(&r.mask_as(secret, Recall::Never));
+        copied = span.end;
+    }
+    masked.push_str(&text[copied..]);
+    Some(masked)
+}
+
+/// The spans of a worker's console text that [`worker_console_text`] masks,
+/// in order, those that overlap merged into one. With `labels` false, only
+/// the shapes read without a secret's name right before the value
+/// ([`placeholder_shape`], [`shaped_values`], [`joined_values`], arrays):
+/// a page's console call reads only these ([`console_plan`]), as the
+/// passes before already read the labels in it, each argument on its own.
+fn worker_console_spans(text: &str, labels: bool) -> Vec<Range<usize>> {
     let mut pieces = Vec::new();
     let mut start = None;
     for (at, c) in text.char_indices() {
@@ -319,8 +984,8 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
     if let Some(from) = start {
         pieces.push(from..text.len());
     }
-    if pieces.len() < 2 {
-        return None;
+    if pieces.is_empty() {
+        return Vec::new();
     }
     let word = |i: usize| &text[pieces[i].clone()];
     // What to mask.
@@ -340,33 +1005,90 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
     }
 
     // A format string's labelled placeholders take the words after it.
+    // Placeholders labelled less plainly ([`placeholder_shape`]): `user %s
+    // logged in with password %s`, `token refreshed %s`, `password for %s is
+    // %s`, `login %s / %s`. The prose may as well go on after one (`reset
+    // password %s` and `failed`), so only the words after it that read as
+    // the value are masked.
     let mut text_start = 0;
-    let mut taken = 0;
+    let mut segments = Vec::new();
     let mut labelled: Option<usize> = None;
     for (at, placeholder) in placeholders(text) {
         if placeholder != "%%" {
             if labelled.is_none() {
-                labelled = secret_named_at_end(&text[text_start..at]).map(|_| taken);
+                labelled = secret_named_at_end(&text[text_start..at]).map(|_| segments.len());
             }
-            taken += 1;
+            segments.push(&text[text_start..at]);
         }
         text_start = at + placeholder.len();
     }
-    if let Some(nth) = labelled {
+    let shaped: Vec<(usize, ArgShape)> = (0..segments.len())
+        .filter_map(|k| placeholder_shape(&segments, k).map(|shape| (k, shape)))
+        .collect();
+    if labelled.is_some() || !shaped.is_empty() {
         // An empty argument leaves two spaces in a row and no word.
         let empty = text.as_bytes()[text_start..]
             .windows(2)
             .filter(|pair| pair == b"  ")
             .count();
-        let after = (0..pieces.len()).filter(|&i| pieces[i].start > text_start);
-        for i in after.skip(nth.saturating_sub(empty)).filter(|&i| !objects[i]) {
-            values[i] = true;
-            spans.push(pieces[i].clone());
+        let after: Vec<usize> = (0..pieces.len())
+            .filter(|&i| pieces[i].start > text_start)
+            .collect();
+        let from = |nth: usize| {
+            after
+                .iter()
+                .copied()
+                .skip(nth.saturating_sub(empty))
+                .filter(|&i| !objects[i])
+        };
+        let mut take = |i: usize, shape: ArgShape| {
+            let value = ArgWord::of(word(i));
+            if !objects[i] && word_reads_as(&value, shape) {
+                spans.push(value.span(pieces[i].start));
+            }
+        };
+        if empty == 0 && after.len() == segments.len() {
+            // As many words as placeholders: each is its argument, and only
+            // the labelled one is the value (not the `10.0.0.1` after it).
+            for &(nth, shape) in &shaped {
+                take(after[nth], shape);
+            }
+        } else {
+            // Each word is read once for each shape, from the first
+            // placeholder of that shape on, however many placeholders.
+            for kind in [
+                ArgShape::Any,
+                ArgShape::NotPlain,
+                ArgShape::Secret,
+                ArgShape::Code,
+            ] {
+                let first = shaped
+                    .iter()
+                    .filter(|(_, shape)| *shape == kind)
+                    .map(|(nth, _)| *nth)
+                    .min();
+                if let Some(nth) = first {
+                    for i in after.iter().copied().skip(nth.saturating_sub(empty)) {
+                        take(i, kind);
+                    }
+                }
+            }
+        }
+        if let Some(nth) = labelled.filter(|_| labels) {
+            for i in from(nth) {
+                values[i] = true;
+                spans.push(pieces[i].clone());
+            }
         }
     }
 
     // A secret's name labels the word after it.
     let last = pieces.len() - 1;
+    let words = Words {
+        text,
+        pieces: &pieces,
+        wallet: std::cell::OnceCell::new(),
+    };
     for i in 0..last {
         if values[i] {
             continue;
@@ -377,6 +1099,23 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         if at < last && ["-", "->", "=>", "–", "—", ":", "="].contains(&word(at)) {
             at += 1;
             separated = true;
+        }
+        // Values whose shape tells them from prose without a secret's name
+        // right before them ([`shaped_values`]). What these mask is only
+        // added: they never mark a word as taken, and the readings below
+        // still run, so all they would mask is masked as without them.
+        shaped_values(&words, i, at, &mut spans);
+        if !labels {
+            continue;
+        }
+        // `secret: [redacted] horse battery staple`: the text pass masked
+        // the first word of a passphrase; the rest of its clause follows.
+        if separated
+            && word(at) == MASK
+            && name_in_word(bare_label(label)).is_some_and(may_hold_a_passphrase)
+            && let Some(end) = clause_end(&words, at)
+        {
+            spans.push(pieces[at].start..end);
         }
         let mut value = ArgWord::of(word(at));
         if values[at] || !value.readable() {
@@ -391,14 +1130,20 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         // Most words are not values: a plain word after a bare name is the
         // rest of a sentence, wherever the name, unless it is all there is or
         // a wallet's phrase.
-        if value.plain
-            && !separated
-            && !scheme
-            && !alone(i.saturating_sub(1), at)
-            && !(phrase_long && may_name_a_phrase(label))
-        {
+        let rest_of_sentence = |plain: bool| {
+            plain
+                && !separated
+                && !scheme
+                && !alone(i.saturating_sub(1), at)
+                && !(phrase_long && may_name_a_phrase(label))
+        };
+        if rest_of_sentence(value.plain) {
             continue;
         }
+        // A value read as prose on its core alone (`**12**`, `!Sunshine!`,
+        // `id=`) is masked, but not taken: the word may still label the next
+        // one (`session id= abc123`), as it did when it was read as prose.
+        let mut untaken = rest_of_sentence(value.core_plain);
         let (name, first) = match name_in_word(label) {
             Some(name) => (Cow::Borrowed(name), i),
             None if i > 0 && reads_with_word_before(label) && may_name_a_secret(word(i - 1)) => {
@@ -428,16 +1173,19 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         if is_next_label(value.word)
             || (!rules::is_sensitive_key(&name, KeyContext::Data)
                 && !rules::is_shaped_secret(&name, value.inner))
-            || (rules::is_counter_key(&name) && value.core.bytes().all(|b| b.is_ascii_digit()))
+            || (rules::is_counter_key(&name) && value.inner.bytes().all(|b| b.is_ascii_digit()))
             || rules::is_ordinary_value_for(&name, value.inner)
         {
             continue;
         }
+        // `tokens #12`: no count on its core alone, as before #105.
+        untaken |= rules::is_counter_key(&name) && value.core.bytes().all(|b| b.is_ascii_digit());
         let rule = rules::prose_rule(&name);
         if rule == ProseRule::Never {
             if value.plain && !separated && !phrase_long {
                 continue;
             }
+            untaken |= value.core_plain && !separated && !phrase_long;
             if separated || first == 0 || phrase_long {
                 spans.push(value.span(pieces[at].start).start..text.len());
                 break;
@@ -446,32 +1194,44 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         // A sentence goes on after a value with nothing closing it.
         let continues =
             at < last && value.closed && word(at + 1).starts_with(|c: char| c.is_ascii_lowercase());
-        // `Password changed`, `otp verified`: what happened, not the value.
-        let happened = value.core.len() > 3 && value.core.to_ascii_lowercase().ends_with("ed");
         // `wrong password 3 times`: a count of one or two digits a sentence
-        // goes on after, where no PIN, code or card security code is that short.
-        let count = !separated
-            && continues
-            && value.core.len() <= 2
-            && value.core.bytes().all(|b| b.is_ascii_digit());
-        let prose = match rule {
-            ProseRule::ProseWordsOnly => {
-                (value.plain && !separated && (!alone(first, at) || happened)) || count
-            }
-            _ if (value.plain || value.small_count) && continues => true,
-            _ => value.plain && !separated,
+        // goes on after, where no PIN, code or card security code is that
+        // short. What is masked is the count, not its core: `**12**` and
+        // `!@#$%12^&*(` are passwords.
+        let count = |digits: &str| {
+            !separated && continues && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit())
         };
-        if prose {
+        let prose = |plain: bool, small_count: bool, happened: bool, count: bool| match rule {
+            // `Password changed`, `otp verified`: what happened, not the value.
+            ProseRule::ProseWordsOnly => (plain && !separated && (!alone(first, at) || happened)) || count,
+            _ if (plain || small_count) && continues => true,
+            _ => plain && !separated,
+        };
+        if prose(value.plain, value.small_count, value.happened, count(value.inner)) {
+            continue;
+        }
+        untaken |= prose(
+            value.core_plain,
+            value.core_small_count,
+            value.core_happened,
+            count(value.core),
+        );
+        spans.push(value.span(pieces[at].start));
+        // `secret: correct horse battery staple`: after a label, a
+        // passphrase's words run to the end of the clause.
+        if separated
+            && value.plain
+            && may_hold_a_passphrase(&name)
+            && let Some(end) = clause_end(&words, at)
+        {
+            spans.push(value.span(pieces[at].start).start..end);
+        }
+        if untaken {
             continue;
         }
         values[at] = true;
-        spans.push(value.span(pieces[at].start));
         // `credentials ana@x.test hunter2`: a user's address and then the password.
-        if value.inner.contains('@')
-            && name.to_ascii_lowercase().contains("cred")
-            && at < last
-            && !values[at + 1]
-        {
+        if value.inner.contains('@') && names_credentials(&name) && at < last && !values[at + 1] {
             let password = ArgWord::of(word(at + 1));
             if password.readable() && !is_next_label(password.word) {
                 values[at + 1] = true;
@@ -480,23 +1240,101 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         }
     }
 
-    if spans.is_empty() {
-        return None;
+    // Values joined to their label, which may be the last word:
+    // `creds=ana:hunter2`, `login('ana','hunter2')`, `seed=abandon …`.
+    for i in 0..=last {
+        joined_values(&words, i, &mut spans);
     }
-    spans.sort_by_key(|span| span.start);
-    let mut masked = String::with_capacity(text.len());
-    let mut copied = 0;
-    for span in spans {
-        let secret = &text[span.clone()];
-        if span.start < copied || secret.is_empty() || super::is_masked(secret) {
+
+    // `password,hunter2`: an array as JavaScript prints it, its items joined
+    // by commas. A secret's name labels the next item
+    // that is not empty (`password,,hunter2`), unless that has no digit, as
+    // most arrays of names have none (`password,email,created_at`), or is a
+    // count (`password,8`); `creds` labels a user and a password, `seed` a
+    // wallet's words (`seed,abandon,…`, `[seed,[abandon,…]]`), and `code`
+    // alone the code after it (`code,482913`).
+    for (i, piece) in pieces.iter().enumerate() {
+        let item = ArgWord::of(word(i));
+        if objects[i] || !item.inner.contains(',') {
             continue;
         }
-        masked.push_str(&text[copied..span.start]);
-        masked.push_str(&r.mask_as(secret, Recall::Never));
-        copied = span.end;
+        let start = piece.start + (item.word.len() - item.opened.len());
+        let items: Vec<(usize, ArgWord, Range<usize>)> = item
+            .inner
+            .split(',')
+            .scan(start, |at, part| {
+                let from = *at;
+                *at += part.len() + 1;
+                Some((from, part))
+            })
+            .filter(|(_, part)| !part.trim().is_empty())
+            .map(|(from, part)| {
+                let value = ArgWord::of(part.trim_start());
+                let from = from + (part.len() - part.trim_start().len());
+                let span = value.span(from);
+                (from, value, span)
+            })
+            .collect();
+        for k in 1..items.len() {
+            let label = items[k - 1].1.inner;
+            let (_, value, span) = &items[k];
+            if label.eq_ignore_ascii_case("seed") {
+                let run = items[k..]
+                    .iter()
+                    .take(24)
+                    .take_while(|(_, item, _)| is_wallet_word(item.inner))
+                    .count();
+                if run >= 12 {
+                    spans.push(span.start..items[k + run - 1].2.end);
+                }
+                continue;
+            }
+            if label.eq_ignore_ascii_case("code") {
+                if k == 1 && k == items.len() - 1 && is_code_digits(value.inner) {
+                    spans.push(span.clone());
+                }
+                continue;
+            }
+            if (label.eq_ignore_ascii_case("creds") || name_in_word(label).is_some_and(names_credentials))
+                && k + 1 < items.len()
+            {
+                let (_, password, password_span) = &items[k + 1];
+                if value.readable()
+                    && (value.plain || value.inner.contains('@'))
+                    && reads_as_password(password)
+                {
+                    spans.push(span.clone());
+                    spans.push(password_span.clone());
+                }
+                continue;
+            }
+            let digits = value.inner.bytes().filter(u8::is_ascii_digit).count();
+            if let Some(name) = name_in_word(label)
+                && value.readable()
+                && digits > 0
+                && !(digits == value.inner.len() && digits <= 3)
+                && !is_next_label(value.word)
+                && (rules::is_sensitive_key(name, KeyContext::Data)
+                    || rules::is_shaped_secret(name, value.inner))
+                && !(rules::is_counter_key(name) && value.inner.bytes().all(|b| b.is_ascii_digit()))
+                && !rules::is_ordinary_value_for(name, value.inner)
+            {
+                spans.push(span.clone());
+            }
+        }
     }
-    masked.push_str(&text[copied..]);
-    Some(masked)
+
+    // Spans that overlap are masked as one: none is cut short by another
+    // that starts before it.
+    spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(previous) if span.start < previous.end => previous.end = previous.end.max(span.end),
+            _ => merged.push(span),
+        }
+    }
+    merged
 }
 
 /// A word of a worker's console text read as a value: without the quotes,
@@ -511,10 +1349,22 @@ struct ArgWord<'a> {
     inner: &'a str,
     /// Without any punctuation around it.
     core: &'a str,
-    /// Letters only, and not longer than most words.
+    /// Letters only, and not longer than most words, but for what ends a
+    /// sentence or labels it (`changed.`, `reset:`, `id=`). Read on what is masked, not
+    /// on the core: `!Sunshine!` is a password, not a word.
     plain: bool,
-    /// Up to three digits.
+    /// Up to three digits, and nothing else in what is masked (`#12!` is not
+    /// a count).
     small_count: bool,
+    /// What happened rather than a value: a plain word in the past tense
+    /// (`changed`, `verified`).
+    happened: bool,
+    /// The three above read on the core, as they were before #105: where
+    /// they say prose and the others do not, the value is masked but the
+    /// word is not taken ([`worker_console_text`]).
+    core_plain: bool,
+    core_small_count: bool,
+    core_happened: bool,
     /// Nothing closes it (no quote, bracket or comma after it).
     closed: bool,
 }
@@ -524,13 +1374,19 @@ impl<'a> ArgWord<'a> {
         let opened = word.trim_start_matches(['\'', '"', '`', '(', '[', '{']);
         let inner = opened.trim_end_matches(['\'', '"', '`', ')', ']', '}', ',', ';']);
         let core = inner.trim_matches(|c: char| !c.is_alphanumeric());
+        let bare = inner.trim_end_matches(['.', '!', '?', ':', '=', '…']);
+        let plain = !bare.is_empty() && bare.len() <= 16 && bare.bytes().all(|b| b.is_ascii_alphabetic());
         ArgWord {
             word,
             opened,
             inner,
             core,
-            plain: core.len() <= 16 && core.bytes().all(|b| b.is_ascii_alphabetic()),
-            small_count: core.len() <= 3 && core.bytes().all(|b| b.is_ascii_digit()),
+            plain,
+            small_count: !inner.is_empty() && inner.len() <= 3 && inner.bytes().all(|b| b.is_ascii_digit()),
+            happened: plain && bare.len() > 3 && bare.to_ascii_lowercase().ends_with("ed"),
+            core_plain: core.len() <= 16 && core.bytes().all(|b| b.is_ascii_alphabetic()),
+            core_small_count: core.len() <= 3 && core.bytes().all(|b| b.is_ascii_digit()),
+            core_happened: core.len() > 3 && core.to_ascii_lowercase().ends_with("ed"),
             closed: inner.len() == opened.len(),
         }
     }
@@ -634,6 +1490,731 @@ fn reads_with_word_before(word: &str) -> bool {
     ["is", "was", "key", "code", "number", "no", "id", "phrase"]
         .iter()
         .any(|second| word.eq_ignore_ascii_case(second))
+}
+
+/// The secret named by the last words of a piece of prose before a
+/// placeholder, however long the prose (`logged in with password`, `the
+/// API key is`), as [`secret_named_at_end`] reads its last one to three
+/// words.
+fn secret_named_last(text: &str) -> Option<String> {
+    let text = text.trim_end();
+    let mut starts = text
+        .char_indices()
+        .filter(|&(at, c)| !c.is_whitespace() && (at == 0 || text[..at].ends_with(char::is_whitespace)))
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    starts.reverse();
+    starts
+        .into_iter()
+        .take(3)
+        .find_map(|start| secret_named_at_end(&text[start..]))
+}
+
+/// Whether a word is HTTP Basic credentials: base64 of `user:password`,
+/// printable, with a user before the colon. Prose is not (`basic auth`
+/// decodes to bytes that are not text).
+fn is_basic_credential(word: &str) -> bool {
+    if !(8..=1024).contains(&word.len()) {
+        return false;
+    }
+    // Written with or without its padding.
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD_NO_PAD.decode(word.trim_end_matches('='))
+    else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    decoded
+        .split_once(':')
+        .is_some_and(|(user, password)| !user.is_empty() && !password.is_empty())
+        && !decoded.chars().any(char::is_control)
+}
+
+/// The words of a worker's console text, as [`worker_console_text`] cuts it.
+struct Words<'a> {
+    text: &'a str,
+    pieces: &'a [Range<usize>],
+    /// How many words of a wallet's list run from each word, up to 24,
+    /// worked out once, the first time a wallet's words are looked for.
+    wallet: std::cell::OnceCell<Vec<(u8, usize)>>,
+}
+
+impl<'a> Words<'a> {
+    fn last(&self) -> usize {
+        self.pieces.len() - 1
+    }
+
+    fn word(&self, i: usize) -> &'a str {
+        &self.text[self.pieces[i].clone()]
+    }
+
+    /// How many words of a wallet's list run from the word at `i`, up to 24
+    /// ([`is_wallet_word`]), without the `.` or `!` that may end the last,
+    /// and passing over the numbers of a list (`1. abandon 2. ability`).
+    fn wallet_run(&self, i: usize) -> usize {
+        usize::from(self.wallet_runs()[i].0)
+    }
+
+    /// Where the run of a wallet's words from the word at `i` ends
+    /// ([`Words::wallet_run`]).
+    fn wallet_run_end(&self, i: usize) -> usize {
+        self.wallet_runs()[i].1
+    }
+
+    /// For each word, how many words of a wallet's list run from it, and
+    /// where they end, worked out from the last word back.
+    fn wallet_runs(&self) -> &[(u8, usize)] {
+        self.wallet.get_or_init(|| {
+            let mut runs = vec![(0u8, 0usize); self.pieces.len() + 1];
+            for k in (0..self.pieces.len()).rev() {
+                let (value, span) = self.value(k);
+                let bare = value.inner.trim_end_matches(['.', '!', '?']);
+                let (count, end) = runs[k + 1];
+                if is_wallet_word(bare) {
+                    let end = if count == 0 { span.start + bare.len() } else { end };
+                    runs[k] = ((count + 1).min(24), end);
+                } else if is_list_number(value.inner) {
+                    // `1. abandon 2. ability …`: a list's numbers count for nothing.
+                    runs[k] = (count, end);
+                }
+            }
+            runs
+        })
+    }
+
+    /// The word at `i` read as a value, and where what it masks is.
+    fn value(&self, i: usize) -> (ArgWord<'a>, Range<usize>) {
+        let value = ArgWord::of(self.word(i));
+        let span = value.span(self.pieces[i].start);
+        (value, span)
+    }
+
+    /// Whether the word at `i` is one of `known`, as a label is written
+    /// (`Code:`, `(creds`, `refreshed,`).
+    fn is(&self, i: usize, known: &[&str]) -> bool {
+        i < self.pieces.len() && {
+            let word = bare_label(self.word(i));
+            known.iter().any(|known| word.eq_ignore_ascii_case(known))
+        }
+    }
+}
+
+/// A word as a label is written, without the quotes and brackets before it
+/// and the `:`, `=` or `,` after it.
+fn bare_label(word: &str) -> &str {
+    word.trim_start_matches(['\'', '"', '`', '(', '[', '{'])
+        .trim_end_matches([':', '=', ','])
+}
+
+/// Masks the values that a secret's name does not label right before them
+/// but whose shape, with the words around them, tells them from prose. The
+/// word at `i` is read as the label, and `at` is the word after it (after a
+/// `-` or `:` written apart).
+/// - `basic YW5hOmh1bnRlcjI=`: a Basic credential without the header's name;
+/// - `code 482913`, `your code is 482913`: a one-time code ([`one_time_code`]);
+/// - `seed abandon ability …`: a wallet's words ([`wallet_words`]);
+/// - `creds ana hunter2`, `login with ana:hunter2`, and a text of three
+///   words `login ana hunter2`: a user and a password ([`credentials`]);
+/// - `token refreshed abc123…`, `password changed to hunter2`, `password for
+///   ana: hunter2`: a value a word or two away from the name
+///   ([`value_a_word_away`]);
+/// - `password 'sunshine' for ana`: a quoted value after a secret's name,
+///   plain words too, to its closing quote ([`quoted_value`]).
+fn shaped_values(words: &Words, i: usize, at: usize, spans: &mut Vec<Range<usize>>) {
+    let label = bare_label(words.word(i));
+    // `Bearer abc123…` without the header's name, as a page's
+    // `console.log("Bearer", token)` reads ([`late_console_entry`]).
+    if label.eq_ignore_ascii_case("bearer") {
+        let (value, span) = words.value(at);
+        if value.readable() && rules::is_credential_after_scheme(value.inner) {
+            spans.push(span);
+        }
+    }
+    if label.eq_ignore_ascii_case("basic") {
+        let (value, span) = words.value(at);
+        if is_basic_credential(value.inner) {
+            spans.push(span);
+        }
+    }
+    if label.eq_ignore_ascii_case("code") {
+        spans.extend(one_time_code(words, i, at));
+    }
+    // `seed phrase: abandon …`, `recovery phrase abandon …`.
+    let phrase = label.eq_ignore_ascii_case("phrase")
+        && i > 0
+        && words.is(i - 1, &["seed", "recovery", "wallet", "backup", "secret"]);
+    if phrase {
+        spans.extend(wallet_words(words, at));
+    }
+    if label.eq_ignore_ascii_case("seed") {
+        // `seed is abandon …`, `seed %s abandon …`: the words after one more.
+        let skip = words.is(at, &["is", "was"])
+            || words
+                .word(at)
+                .get(..2)
+                .is_some_and(super::text::is_format_placeholder);
+        let at = if skip && at < words.last() { at + 1 } else { at };
+        spans.extend(wallet_words(words, at));
+    }
+    credentials(words, i, at, spans);
+    spans.extend(value_a_word_away(words, i, at));
+    spans.extend(quoted_value(words, i, at));
+}
+
+/// `code 482913`: four to eight digits after `code`, or after `code is`. A
+/// code is a one-time code after a word that says so (`mfa code`, and
+/// `your code` where the code ends the text), after `is` or `was` unless the word before says it is another
+/// code (`exit code is 1`), and at the start of the text only where nothing
+/// but punctuation comes after it (`code 482913`, but not `code 1006
+/// abnormal closure`).
+fn one_time_code(words: &Words, i: usize, at: usize) -> Option<Range<usize>> {
+    let last = words.last();
+    let verb = words.is(at, &["is", "was"]);
+    let at = if verb { at + 1 } else { at };
+    if at > last {
+        return None;
+    }
+    let (value, span) = words.value(at);
+    let digits = value.inner.trim_end_matches(['.', '!', '?', ':']);
+    if !(4..=8).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ends = (at + 1..=last).all(|k| !words.word(k).chars().any(char::is_alphanumeric));
+    let named = if verb {
+        i == 0 || !names_another_code(words.word(i - 1))
+    } else if i == 0 {
+        ends
+    } else {
+        // `your code 482913`, but not `Your code 2048 lines long` or `[auth]
+        // code 1006 abnormal closure`: after a word that only may say so,
+        // the code ends the text.
+        let before = words.word(i - 1);
+        let weak = ["your", "entered", "auth", "access"].iter().any(|known| {
+            before
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .eq_ignore_ascii_case(known)
+        });
+        names_a_one_time_code(before) && (ends || !weak)
+    };
+    named.then(|| span.start..span.start + digits.len())
+}
+
+/// Whether the word before `code` makes it a one-time code (`your code`,
+/// `verification code`) rather than another code (`exit code`, `error
+/// code`, `postal code`).
+fn names_a_one_time_code(word: &str) -> bool {
+    const WORDS: [&str; 15] = [
+        "your",
+        "verification",
+        "login",
+        "signin",
+        "sign-in",
+        "otp",
+        "sms",
+        "security",
+        "confirmation",
+        "access",
+        "auth",
+        "2fa",
+        "mfa",
+        "one-time",
+        "entered",
+    ];
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    WORDS.iter().any(|known| word.eq_ignore_ascii_case(known))
+}
+
+/// Whether the word before `code is` says it is not a one-time code.
+fn names_another_code(word: &str) -> bool {
+    const WORDS: [&str; 22] = [
+        "error", "exit", "status", "http", "response", "return", "reason", "result", "zip", "postal",
+        "country", "area", "dial", "promo", "coupon", "discount", "referral", "product", "color", "char",
+        "close", "source",
+    ];
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    WORDS.iter().any(|known| word.eq_ignore_ascii_case(known))
+}
+
+/// Words of the BIP-39 English list, which wallets' recovery phrases are
+/// made of: `bip39_english.txt` is the list as published with BIP-39,
+/// <https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt>
+/// (BIP-39 is under the MIT licence).
+static WALLET_WORDS: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| include_str!("bip39_english.txt").lines().collect());
+
+/// Whether a word is on the BIP-39 English list.
+fn is_wallet_word(word: &str) -> bool {
+    if !(3..=8).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut lower = [0u8; 8];
+    for (to, from) in lower.iter_mut().zip(word.bytes()) {
+        *to = from.to_ascii_lowercase();
+    }
+    let lower = &lower[..word.len()];
+    WALLET_WORDS
+        .binary_search_by(|known| known.as_bytes().cmp(lower))
+        .is_ok()
+}
+
+/// A wallet's recovery phrase from the word at `at`: 12 to 24 words of the
+/// BIP-39 list, as words (`seed abandon ability …`, in quotes or not) or as
+/// one array (`seed abandon,ability,…`, `['abandon','ability',…]`). The runs
+/// of the list's words are worked out once for the text
+/// ([`Words::wallet_run`]), so a text of `seed seed seed …` costs no more
+/// than its length.
+fn wallet_words(words: &Words, at: usize) -> Option<Range<usize>> {
+    const MOST: usize = 24;
+    let (first, span) = words.value(at);
+    if first.inner.contains(',') {
+        let items: Vec<&str> = first.inner.split(',').take(MOST + 1).collect();
+        let all = (12..=MOST).contains(&items.len())
+            && items
+                .iter()
+                .all(|item| is_wallet_word(item.trim().trim_matches(['\'', '"', '`'])));
+        return all.then_some(span);
+    }
+    let count = words.wallet_run(at);
+    (count >= 12).then(|| span.start..words.wallet_run_end(at))
+}
+
+/// Whether a word numbers an item of a list: `1.`, `12)`, `3:`.
+fn is_list_number(word: &str) -> bool {
+    let digits = word.trim_end_matches(['.', ')', ':']);
+    digits.len() < word.len() && (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A user and a password, without labels:
+/// - `creds ana hunter2`, `credentials: ana hunter2`: after `creds`, a
+///   user's name (not a word of a sentence, as `creds for ana`, nor what
+///   the credentials are, as `credentials provider aws_sso`) and a password
+///   ([`reads_as_password`]);
+/// - `creds ana:hunter2`, `login with ana:hunter2`: after `creds`, `login`,
+///   `signin` or `auth`, the password after the colon, unless it is a
+///   number (`login at 10:00`) or a path;
+/// - `login ana hunter2`: a text of these three words alone, the password
+///   as above (not `login took 250ms`, `login requires 2fa`).
+fn credentials(words: &Words, i: usize, at: usize, spans: &mut Vec<Range<usize>>) {
+    let last = words.last();
+    let label = bare_label(words.word(i));
+    let creds = name_in_word(label).is_some_and(names_credentials)
+        || ["cred", "creds"]
+            .iter()
+            .any(|short| label.eq_ignore_ascii_case(short));
+    let login = ["login", "logon", "signin", "sign-in", "auth"]
+        .iter()
+        .any(|known| label.eq_ignore_ascii_case(known));
+    if !creds && !login {
+        return;
+    }
+    let (user, user_span) = words.value(at);
+    // `creds ana@x.test hunter2`: after an address, the next word, as after
+    // `credentials` ([`worker_console_text`]).
+    let address = creds && user.inner.contains('@') && user.readable();
+    if at < last
+        && ((user.plain && reads_as_user(&user)) || address)
+        && (creds || (i == 0 && at == 1 && last == 2))
+    {
+        let (password, span) = words.value(at + 1);
+        let lenient = address && password.readable() && !is_next_label(password.word);
+        if lenient || reads_as_password(&password) {
+            if creds {
+                spans.push(user_span);
+            }
+            spans.push(span);
+        }
+    }
+    let at = if at < last && words.is(at, &["with", "as"]) {
+        at + 1
+    } else {
+        at
+    };
+    let (pair, span) = words.value(at);
+    if let Some((user, password)) = pair.inner.split_once(':')
+        && !user.is_empty()
+        && !password.is_empty()
+        && !password.bytes().all(|b| b.is_ascii_digit())
+        && !pair.inner.contains('/')
+    {
+        spans.push(span.start + user.len() + 1..span.end);
+    }
+}
+
+/// Values joined to the word at `i` that labels them: a wallet's words
+/// (`seed=abandon ability …`), and a user and a password
+/// ([`joined_credentials`]).
+fn joined_values(words: &Words, i: usize, spans: &mut Vec<Range<usize>>) {
+    // `seed=abandon ability …`: the first word is joined to the label.
+    let raw = words.word(i);
+    if let Some((name, first)) = raw.split_once(['=', ':'])
+        && bare_label(name).eq_ignore_ascii_case("seed")
+        && is_wallet_word(first)
+        && words.wallet_run(i + 1) >= 11
+    {
+        let from = words.pieces[i].start + name.len() + 1;
+        let end = words.wallet_run_end(i + 1);
+        spans.push(from..end);
+    }
+    joined_credentials(words, i, i + 1, spans);
+}
+
+/// A user and a password joined to the label: `creds=ana:hunter2`,
+/// `login(ana, hunter2)`, `login('ana','hunter2')`. The password, if it
+/// is not a plain word, a number or a path, is masked.
+fn joined_credentials(words: &Words, i: usize, at: usize, spans: &mut Vec<Range<usize>>) {
+    const LABELS: [&str; 8] = [
+        "creds",
+        "cred",
+        "credentials",
+        "login",
+        "logon",
+        "signin",
+        "sign-in",
+        "auth",
+    ];
+    let raw = words.word(i);
+    let start = words.pieces[i].start;
+    let is_label = |name: &str| {
+        LABELS
+            .iter()
+            .any(|known| bare_label(name).eq_ignore_ascii_case(known))
+    };
+    fn password(text: &str) -> Option<ArgWord<'_>> {
+        let value = ArgWord::of(text);
+        let number = value.inner.bytes().all(|b| b.is_ascii_digit());
+        (value.readable() && !value.plain && !value.inner.contains(['/', '~']) && !number).then_some(value)
+    }
+    if let Some((name, pair)) = raw.split_once('=')
+        && is_label(name)
+        && let Some((user, pass)) = pair.split_once(':')
+        && !user.is_empty()
+        && let Some(value) = password(pass)
+    {
+        let from = start + name.len() + 1 + user.len() + 1 + (pass.len() - value.opened.len());
+        spans.push(from..from + value.inner.len());
+        return;
+    }
+    let Some((name, args)) = raw.split_once('(') else {
+        return;
+    };
+    if !is_label(name) {
+        return;
+    }
+    let args_start = start + name.len() + 1;
+    if let Some(inside) = args.strip_suffix(')').or_else(|| args.strip_suffix(");")) {
+        // `login('ana','hunter2')`, all in one word.
+        if let Some((user, pass)) = inside.split_once(',')
+            && !user.trim().is_empty()
+            && let Some(value) = password(pass.trim_start())
+        {
+            let from = args_start + user.len() + 1 + (pass.len() - pass.trim_start().len());
+            let from = from + (pass.trim_start().len() - value.opened.len());
+            spans.push(from..from + value.inner.len());
+        }
+    } else if args.ends_with(',') && at < words.pieces.len() {
+        // `login(ana, hunter2)`.
+        let next = words.word(at);
+        let next = next.strip_suffix(';').unwrap_or(next);
+        if let Some(inside) = next.strip_suffix(')')
+            && let Some(value) = password(inside)
+        {
+            let from = words.pieces[at].start + (inside.len() - value.opened.len());
+            spans.push(from..from + value.inner.len());
+        }
+    }
+}
+
+/// Whether a name is a user's credentials (`creds`, `credentials`).
+fn names_credentials(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("cred")
+}
+
+/// Whether a plain word after `creds` may be a user's name rather than the
+/// rest of a sentence (`creds for ana`, `credentials loaded`) or what the
+/// credentials are (`credentials provider`, `creds cache`).
+fn reads_as_user(word: &ArgWord) -> bool {
+    const WORDS: [&str; 45] = [
+        "for", "via", "to", "from", "in", "on", "at", "with", "of", "by", "and", "or", "as", "into", "until",
+        "since", "per", "ok", "are", "expire", "expires", "valid", "type", "provider", "region", "profile",
+        "file", "cache", "helper", "store", "manager", "loader", "chain", "source", "format", "mode", "kind",
+        "version", "scope", "path", "id", "key", "name", "config", "process",
+    ];
+    word.readable()
+        && !word.happened
+        && !says_what_happened(word.word)
+        && !WORDS.iter().any(|known| word.inner.eq_ignore_ascii_case(known))
+}
+
+/// Whether a word after a user's name reads as a password: a value of a
+/// secret's shape ([`has_a_secrets_shape`]), not a path (`/tmp/x`,
+/// `~/.aws`) nor the next name.
+fn reads_as_password(word: &ArgWord) -> bool {
+    word.readable()
+        && !is_next_label(word.word)
+        && !word.inner.contains(['/', '~'])
+        && has_a_secrets_shape(word)
+}
+
+/// A value a word or two away from a secret's name, where that word says
+/// what was done with it or labels it:
+/// - `token refreshed abc123…`, `otp sent: 482913`, `token was refreshed
+///   abc123…`, `password changed to hunter2`, `token refreshed, new: abc…`:
+///   after a word that says what happened ([`says_what_happened`]) or
+///   labels the value ([`labels_after_a_name`]), and one `to`, `as`, `new`
+///   or `value` after it;
+/// - `OTP sent to +15550100 482913`: four to eight digits after `to`, `via`
+///   or `for` and one word more;
+/// - `password for ana: hunter2`, `password for ana is hunter2`.
+///
+/// Only a value of a secret's shape is masked ([`has_a_secrets_shape`]):
+/// the rest of a sentence comes there as well (`token refreshed in 250ms`,
+/// `token signed RS256`, `password changed 2 days ago`).
+fn value_a_word_away(words: &Words, i: usize, at: usize) -> Option<Range<usize>> {
+    let last = words.last();
+    let label = words.word(i);
+    let named = |k: usize| name_in_word(words.word(k)).map(str::to_string);
+    let (name, value_at) = if words.is(i, &["for"]) {
+        // `password for ana: hunter2`, `password for ana is hunter2`.
+        let name = (i > 0).then(|| named(i - 1)).flatten()?;
+        let user = words.word(at);
+        let value_at = if user.ends_with(':') {
+            at + 1
+        } else if words.is(at + 1, &["is", "was"]) {
+            at + 2
+        } else if at < last && says_what_happened(words.word(at + 1)) {
+            // `password for ana changed to hunter2`.
+            if words.is(at + 2, &["to", "as"]) {
+                at + 3
+            } else {
+                at + 2
+            }
+        } else {
+            return None;
+        };
+        (name, value_at)
+    } else if says_what_happened(label.trim_end_matches(',')) || labels_after_a_name(label) {
+        let name = match i {
+            0 => return None,
+            1 => named(0)?,
+            _ if words.is(i - 1, &["was", "is", "been"]) => named(i - 2).or_else(|| named(i - 1))?,
+            _ => named(i - 1)?,
+        };
+        // `OTP sent to +15550100 482913`.
+        if words.is(at, &["to", "via", "for"]) && at + 2 <= last {
+            let (value, span) = words.value(at + 2);
+            if (4..=8).contains(&value.inner.len())
+                && value.inner.bytes().all(|b| b.is_ascii_digit())
+                && named_value(&name, &value)
+            {
+                return Some(span);
+            }
+        }
+        let mut value_at = at;
+        if words.is(at, &["for"]) && at + 1 < last && words.word(at + 1).ends_with(':') {
+            // `token refreshed for ana: abc123…`.
+            value_at = at + 2;
+        } else if words.is(at, &["from"]) && words.is(at + 2, &["to"]) {
+            // `password changed from old1234 to hunter2`.
+            value_at = at + 3;
+        }
+        for _ in 0..2 {
+            if value_at < last && words.is(value_at, &["to", "as", "new", "value"]) {
+                value_at += 1;
+            }
+        }
+        (name, value_at)
+    } else {
+        return None;
+    };
+    if value_at > last {
+        return None;
+    }
+    let (value, span) = words.value(value_at);
+    // A number a word away is a short secret's (`pin set 1234`), not a
+    // token's (`token fetched 2001`).
+    let number = value.inner.bytes().all(|b| b.is_ascii_digit());
+    let short = rules::prose_rule(&name) == ProseRule::ProseWordsOnly;
+    (named_value(&name, &value) && has_a_secrets_shape(&value) && (!number || short)).then_some(span)
+}
+
+/// Whether a value read a word away from a secret's name is that secret's:
+/// the name is sensitive, or the value has the shape the name holds
+/// (`card`); not a count of a counter (`tokens`), a value that is ordinary
+/// under the name (`pwd`), or a phrase (plain words, never read a word
+/// away).
+fn named_value(name: &str, value: &ArgWord) -> bool {
+    value.readable()
+        && !is_next_label(value.word)
+        && (rules::is_sensitive_key(name, KeyContext::Data) || rules::is_shaped_secret(name, value.inner))
+        && !(rules::is_counter_key(name) && value.inner.bytes().all(|b| b.is_ascii_digit()))
+        && !rules::is_ordinary_value_for(name, value.inner)
+        && rules::prose_rule(name) != ProseRule::Never
+}
+
+/// A quoted value after a secret's name, to its closing quote, plain words
+/// too: `password 'sunshine' for ana`, `secret "correct horse battery
+/// staple"`. A quote is closed within 16 words, or the value is not read.
+fn quoted_value(words: &Words, i: usize, at: usize) -> Option<Range<usize>> {
+    let name = name_in_word(bare_label(words.word(i)))?;
+    let opening = words.word(at);
+    let quote = opening.chars().next().filter(|c| ['\'', '"', '`'].contains(c))?;
+    if !rules::is_sensitive_key(name, KeyContext::Data) || rules::prose_rule(name) == ProseRule::Never {
+        return None;
+    }
+    let start = words.pieces[at].start + quote.len_utf8();
+    let last = words.last().min(at + 15);
+    for k in at..=last {
+        let piece = &words.pieces[k];
+        let from = if k == at { start } else { piece.start };
+        let word = &words.text[from..piece.end];
+        let closed = word.trim_end_matches([',', ';', '.', ')', ']', '}', ':']);
+        if let Some(inside) = closed.strip_suffix(quote) {
+            let end = from + inside.len();
+            let value = &words.text[start..end];
+            let one = ArgWord::of(value);
+            let readable = value.contains(char::is_whitespace) || one.readable();
+            return (end > start && readable && !value.contains(MASK)).then_some(start..end);
+        }
+    }
+    None
+}
+
+/// Whether a secret's name may hold a passphrase of plain words, which runs
+/// on after a label (`secret: correct horse battery staple`).
+fn may_hold_a_passphrase(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["pass", "pwd", "secret", "phrase"]
+        .iter()
+        .any(|part| name.contains(part))
+}
+
+/// Where a passphrase that starts at the word at `at` ends: its plain words
+/// after the first, to the word that ends the clause (`,`, `;`, `.`) or
+/// before the first that is not a plain word or is a label (`token:`), at
+/// most 16. A passphrase is read only where there are two words more at
+/// least and none of them is a word of a sentence (`for`, `ok`, `then`):
+/// after `password:` the next words are as often the rest of a sentence
+/// (`password: [redacted] ok`, `password: sunshine for ana`).
+fn clause_end(words: &Words, at: usize) -> Option<usize> {
+    const PROSE: [&str; 40] = [
+        "a", "an", "the", "and", "or", "but", "for", "to", "of", "in", "on", "at", "by", "with", "from",
+        "as", "is", "was", "are", "be", "it", "this", "that", "then", "now", "ok", "okay", "done", "yes",
+        "no", "not", "please", "again", "here", "there", "set", "sent", "saved", "used", "user",
+    ];
+    let (first, _) = words.value(at);
+    let masked = first.word == MASK;
+    if !masked && (!first.closed || first.inner.ends_with(['.', '!', '?', ':', '…'])) {
+        return None;
+    }
+    let last = words.last().min(at + 16);
+    let mut end = None;
+    let mut count = 0;
+    for k in at + 1..=last {
+        let (value, span) = words.value(k);
+        if !value.plain || value.word.ends_with([':', '=']) || names_a_secret(value.word) || !value.readable()
+        {
+            break;
+        }
+        let bare = value.inner.trim_end_matches(['.', '!', '?', ':', '…']);
+        if PROSE.iter().any(|word| bare.eq_ignore_ascii_case(word)) {
+            return None;
+        }
+        end = Some(span.start + bare.len());
+        count += 1;
+        if value.inner.len() > bare.len() || value.inner.len() < value.opened.len() {
+            break;
+        }
+    }
+    end.filter(|_| count >= 2)
+}
+
+/// Whether a word says what happened to the value named before it, so the
+/// value may come after it: a word in the past tense other than those that
+/// say what is wrong (`refreshed`, `generated`, but not `required` or
+/// `expired`), or `sent`, `set`, `reset` or `got`.
+fn says_what_happened(word: &str) -> bool {
+    let word = word.trim_end_matches([':', '=']);
+    let happened = word.len() > 3 && word.len() <= 16 && word.to_ascii_lowercase().ends_with("ed");
+    word.bytes().all(|b| b.is_ascii_alphabetic())
+        && !rules::is_prose_word(word)
+        && (happened
+            || ["sent", "set", "reset", "got"]
+                .iter()
+                .any(|known| word.eq_ignore_ascii_case(known)))
+}
+
+/// Whether a word with `:` or `=` after it introduces the value named
+/// before it (`token expired: abc123…`, `password new: hunter2`): a word
+/// that says what happened, or one of a few that name the value itself
+/// (`value`, `raw`, `hash`). Others label something else about it (`token
+/// ttl: 3600`, `token alg: RS256`).
+fn labels_after_a_name(word: &str) -> bool {
+    const WORDS: [&str; 14] = [
+        "value",
+        "val",
+        "raw",
+        "new",
+        "current",
+        "old",
+        "plain",
+        "plaintext",
+        "string",
+        "hash",
+        "expired",
+        "invalid",
+        "rejected",
+        "revoked",
+    ];
+    let bare = word.trim_end_matches([':', '=']);
+    bare.len() < word.len()
+        && (says_what_happened(bare) || WORDS.iter().any(|known| bare.eq_ignore_ascii_case(known)))
+}
+
+/// Whether a word has a secret's shape, as a value read away from its name
+/// must: four to eight digits (a one-time code, a PIN), or six characters
+/// or more with letters and digits in one part (`abc123def456`, `hunter2`,
+/// `sk_live_51Hx…`), and not a version (`v1.2.3`), a measure (`1.5s`,
+/// `1.2KB`), a date or a time, an algorithm (`RS256`), a path or a pair
+/// (`expires_at=1798339153`). Words joined by `-` or `_` with letters in
+/// one part and digits in another (`RSA-2048`, `kid-2026-12`, `user_42`)
+/// are names, not secrets.
+fn has_a_secrets_shape(word: &ArgWord) -> bool {
+    let value = word.inner;
+    if value.is_empty() || value.contains(['/', '=']) || word.plain {
+        return false;
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return (4..=8).contains(&value.len());
+    }
+    let bytes = value.as_bytes();
+    let version = value
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(value)
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let number = value
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    let unit = &value[number..];
+    let measure = number > 0
+        && (1..=3).contains(&unit.len())
+        && unit.bytes().all(|b| b.is_ascii_alphabetic() || b == b'%');
+    // `2026-12-28T10:00:00Z`, and written compact, `20261228T101500Z`.
+    let digits = value.bytes().filter(u8::is_ascii_digit).count();
+    let time = value
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b"-:.+TZ".contains(&b))
+        && (value.bytes().any(|b| b"-:".contains(&b)) || (digits >= 8 && value.contains('T')));
+    let algorithm = bytes.len() == 5
+        && b"HRPE".contains(&bytes[0].to_ascii_uppercase())
+        && bytes[1].eq_ignore_ascii_case(&b'S')
+        && bytes[2..].iter().all(u8::is_ascii_digit);
+    let mixed = value.split(['-', '_', '.', ':']).any(|part| {
+        part.bytes().any(|b| b.is_ascii_alphabetic()) && part.bytes().any(|b| b.is_ascii_digit())
+    });
+    value.len() >= 6 && mixed && !version && !measure && !time && !algorithm
 }
 
 /// The text of a string console argument (`{"type": "string", "value": …}`).
@@ -1658,6 +3239,489 @@ mod tests {
         assert_eq!(p["entry"]["text"], text);
     }
 
+    /// A text that any shape a page's console call reads masks something in
+    /// passes the filter that spares the others that reading
+    /// ([`super::may_hold_a_shape`]).
+    fn shape_read_after_the_filter(text: &str) {
+        let read = !super::worker_console_spans(text, false).is_empty();
+        let passes = super::may_hold_a_shape(&[json!({"type": "string", "value": text})]);
+        assert!(!read || passes, "the console filter would skip {text:?}");
+    }
+
+    /// Every console call a shape masks something in passes the filter,
+    /// whatever its arguments are: strings, numbers, objects with their
+    /// previews, arrays, descriptions and unserializable values.
+    #[test]
+    fn the_console_filter_spares_no_call_a_shape_reads() {
+        let object = |properties: &[(&str, &str)], array: bool| {
+            let properties: Vec<Value> = properties
+                .iter()
+                .map(|(name, value)| json!({"name": name, "type": "string", "value": value}))
+                .collect();
+            let mut preview = json!({"type": "object", "description": "Object", "overflow": false, "properties": properties});
+            if array {
+                preview["subtype"] = json!("array");
+            }
+            json!({"type": "object", "className": "Object", "description": "Object", "preview": preview})
+        };
+        let string = |text: &str| json!({"type": "string", "value": text});
+        let number = |n: u64| json!({"type": "number", "value": n, "description": n.to_string()});
+        let seed = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let calls: Vec<Vec<Value>> = vec![
+            vec![
+                string("user %s logged in with password %s"),
+                string("ana"),
+                string("hunter2"),
+            ],
+            vec![string("password for %s is %s"), string("ana"), string("hunter2")],
+            vec![string("login %s / %s"), string("ana"), string("hunter2")],
+            vec![string("logging in %s:%s"), string("ana"), string("hunter2")],
+            vec![string("signing in %s:%s"), string("ana"), string("hunter2")],
+            vec![string("token refreshed %s"), string("abc123def456")],
+            vec![string("otp sent:"), number(482913)],
+            vec![string("your code is %d"), number(482913)],
+            vec![string("code"), number(482913)],
+            vec![string("creds"), string("ana"), string("hunter2")],
+            vec![string("creds"), object(&[("0", "ana"), ("1", "hunter2")], true)],
+            vec![string("seed"), string(seed)],
+            vec![
+                string("seed"),
+                object(&[("0", "abandon"), ("1", "ability")], true),
+            ],
+            vec![string("basic"), string("YW5hOmh1bnRlcjI=")],
+            vec![string("Bearer"), string("abc123def456")],
+            vec![string("API key %s"), string("SECRET_K_3")],
+            vec![
+                string("user %s logged in with password %s"),
+                object(&[("name", "ana")], false),
+                string("hunter2"),
+            ],
+            vec![object(&[("user", "ana"), ("password", "hunter2")], false)],
+            vec![string("logged in with p%61ssword %s"), string("hunter2")],
+            vec![
+                json!({"type": "bigint", "unserializableValue": "482913n"}),
+                string("code"),
+            ],
+            vec![json!({"type": "symbol", "description": "Symbol(token refreshed abc123def456)"})],
+        ];
+        for args in &calls {
+            let read = super::plan_console_args(args).is_some();
+            assert!(
+                !read || super::may_hold_a_shape(args),
+                "the console filter would skip {args:?}"
+            );
+        }
+        // A shape masks in most of these, so the check is not empty; a call
+        // with no such word does not pass.
+        let read = calls
+            .iter()
+            .filter(|args| super::plan_console_args(args).is_some())
+            .count();
+        assert!(read >= 15, "only {read} of {} calls are read", calls.len());
+        assert!(!super::may_hold_a_shape(&[string(
+            "fetch finished, rendering the dashboard for user 42"
+        )]));
+    }
+
+    /// Review of #129, round 4: a piece between masks whose text is also
+    /// inside an earlier mask could be placed there, and a span after it
+    /// was lost; such a string is masked whole now.
+    #[test]
+    fn a_piece_that_could_be_in_two_places_masks_the_string_whole() {
+        let read = "b ab   bba ";
+        let now = "[redacted]b [redacted][redacted]";
+        assert!(super::aligned_pieces(read, now).is_none());
+        // Nor is one with a mask written in it as it came.
+        assert!(super::aligned_pieces("[redacted]ab[", "[redacted][redacted][").is_none());
+        // Lined up only one way, it is lined up.
+        let pieces = super::aligned_pieces("token abc ok", "token [redacted] ok").unwrap();
+        assert_eq!(pieces, vec![(0..6, 0..6), (9..12, 16..19)]);
+    }
+
+    /// Review of #129, round 3: where a pass changed a console string since it
+    /// was read, the two are lined up once, not looked for again from each
+    /// span (2 MB took 145 s), and no mask is lost.
+    #[test]
+    fn a_console_string_changed_by_a_pass_is_lined_up_in_linear_time() {
+        let unit = "creds ana hunter2x9Q ";
+        let time = |size: usize| {
+            let text = format!("password: hunter2x9Q {}", unit.repeat(size / unit.len()));
+            let mut params = json!({"type": "log", "args": [{"type": "string", "value": text}]});
+            let started = std::time::Instant::now();
+            let _ = Redactor::new().redact_cdp_event("Runtime.consoleAPICalled", &mut params);
+            let elapsed = started.elapsed().as_secs_f64();
+            let out = params["args"][0]["value"].as_str().unwrap().to_string();
+            (elapsed, out)
+        };
+        let (small, out) = time(200_000);
+        assert!(!out.contains("hunter2x9Q"), "a mask was lost");
+        let (large, out) = time(2_000_000);
+        assert!(!out.contains("hunter2x9Q"), "a mask was lost");
+        // Ten times the text, about ten times the time, not a hundred.
+        assert!(
+            large < 0.5 || large / small < 30.0,
+            "200 KB {small:.3} s, 2 MB {large:.3} s"
+        );
+    }
+
+    /// The shapes of #105: each masked, and the prose beside it that must
+    /// stay shown.
+    #[test]
+    fn worker_console_shapes_without_a_label_beside_them() {
+        let wallet = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let (seed, seed_separated) = (format!("seed {wallet}"), format!("seed: {wallet}"));
+        let seed_then = format!("seed {wallet} loaded");
+        let seed_quoted = format!("seed \"{wallet}\"");
+        let seed_array = format!("seed {}", wallet.replace(' ', ","));
+        let seed_js = format!("seed ['{}']", wallet.replace(' ', "','"));
+        let seed_longer = format!("seed {wallet} xy");
+        let seed_is = format!("seed is {wallet}");
+        let seed_joined = format!("seed={wallet}");
+        let seed_placeholder = format!("seed %s {wallet}");
+        let numbered: Vec<String> = wallet
+            .split(' ')
+            .enumerate()
+            .map(|(k, w)| format!("{}. {w}", k + 1))
+            .collect();
+        let seed_numbered = format!("seed {}", numbered.join(" "));
+        let seed_items = format!("seed,{}", wallet.replace(' ', ","));
+        let seed_nested = format!("[seed,[{}]]", wallet.replace(' ', ","));
+        for (text, masked) in [
+            // What is masked is read, not its core: symbols around one or two
+            // digits are a password, not a count.
+            ("password !@#$%12^&*( rejected", "password [redacted] rejected"),
+            ("password **12** was wrong", "password [redacted] was wrong"),
+            ("password ##99## failed again", "password [redacted] failed again"),
+            ("password !Sunshine! for ana", "password [redacted] for ana"),
+            ("token #12! sent", "token [redacted] sent"),
+            // A label is not a value of the name before it.
+            ("session id= abc123def456", "session id= [redacted]"),
+            (
+                "secret key= {dragon99} color: red",
+                "secret key= {[redacted]} color: red",
+            ),
+            // A word between the name and the value.
+            ("token refreshed abc123def456", "token refreshed [redacted]"),
+            ("token refreshed abc123\u{2026}", "token refreshed [redacted]"),
+            ("otp sent: 482913", "otp sent: [redacted]"),
+            ("token expired: abc123def456", "token expired: [redacted]"),
+            ("OTP generated 482913 for ana", "OTP generated [redacted] for ana"),
+            (
+                "api_key rotated sk_live_51Hxyz0123456789abcd",
+                "api_key rotated [redacted]",
+            ),
+            // Prose before a placeholder.
+            (
+                "user %s logged in with password %s ana hunter2",
+                "user %s logged in with password %s ana [redacted]",
+            ),
+            (
+                "signing in %s with the API key %s ana SECRET_K_3",
+                "signing in %s with the API key %s ana [redacted]",
+            ),
+            // A user and a password after `creds`, without labels.
+            ("creds ana hunter2", "creds [redacted] [redacted]"),
+            (
+                "credentials ana hunter2 loaded",
+                "credentials [redacted] [redacted] loaded",
+            ),
+            ("creds: ana hunter2", "creds: [redacted] [redacted]"),
+            // A Basic credential without the header's name.
+            ("basic YW5hOmh1bnRlcjI=", "basic [redacted]"),
+            (
+                "sending Basic YW5hOmh1bnRlcjI= now",
+                "sending Basic [redacted] now",
+            ),
+            // Arrays.
+            ("password,hunter2", "password,[redacted]"),
+            ("token,abc123def456,user,ana", "token,[redacted],user,ana"),
+            ("['password,hunter2']", "['password,[redacted]']"),
+            // A one-time code.
+            ("code 482913", "code [redacted]"),
+            ("Your code: 482913", "Your code: [redacted]"),
+            ("verification code 48291", "verification code [redacted]"),
+            // A wallet's words after `seed`.
+            (seed.as_str(), "seed [redacted]"),
+            (seed_separated.as_str(), "seed: [redacted]"),
+            // From the review of #129: the shapes in other forms.
+            ("password,,hunter2", "password,,[redacted]"),
+            ("\"creds ana hunter2\"", "\"creds [redacted] [redacted]\""),
+            ("(creds ana hunter2)", "(creds [redacted] [redacted])"),
+            ("creds ana:hunter2", "creds ana:[redacted]"),
+            ("login with ana:hunter2", "login with ana:[redacted]"),
+            ("signin as ana:Hunter2!", "signin as ana:[redacted]"),
+            ("code is 482913", "code is [redacted]"),
+            ("the code was 482913", "the code was [redacted]"),
+            (
+                "your verification code is 482913",
+                "your verification code is [redacted]",
+            ),
+            ("password changed to hunter2", "password changed to [redacted]"),
+            ("token set to abc123def456", "token set to [redacted]"),
+            (
+                "token was refreshed abc123def456",
+                "token was refreshed [redacted]",
+            ),
+            (
+                "token refreshed, new: abc123def456",
+                "token refreshed, new: [redacted]",
+            ),
+            (
+                "token rotated, new value abc123def456",
+                "token rotated, new value [redacted]",
+            ),
+            ("OTP sent to +15550100 482913", "OTP sent to +15550100 [redacted]"),
+            ("password for ana: hunter2", "password for ana: [redacted]"),
+            ("password for ana is hunter2", "password for ana is [redacted]"),
+            ("secret: correct horse battery staple", "secret: [redacted]"),
+            (
+                "secret: correct horse battery, then more",
+                "secret: [redacted], then more",
+            ),
+            ("password 'sunshine' for ana", "password '[redacted]' for ana"),
+            ("secret \"correct horse battery staple\"", "secret \"[redacted]\""),
+            ("login ana hunter2", "login ana [redacted]"),
+            ("auth ana Hunter2!", "auth ana [redacted]"),
+            (
+                "user %s logged in with password %s from %s ana hunter2 10.0.0.1",
+                "user %s logged in with password %s from %s ana [redacted] 10.0.0.1",
+            ),
+            (
+                "password for %s is %s ana hunter2",
+                "password for %s is %s ana [redacted]",
+            ),
+            (
+                "token for %s: %s ana abc123def456",
+                "token for %s: %s ana [redacted]",
+            ),
+            ("login %s / %s ana hunter2", "login %s / %s ana [redacted]"),
+            ("signing in %s:%s ana hunter2", "signing in %s:%s ana [redacted]"),
+            ("token refreshed %s abc123def456", "token refreshed %s [redacted]"),
+            ("creds ana@x.test hunter2", "creds [redacted] [redacted]"),
+            ("basic YW5hOmh1bnRlcjI", "basic [redacted]"),
+            // From the review of #129, round 2.
+            ("creds,ana,hunter2", "creds,[redacted],[redacted]"),
+            ("code,482913", "code,[redacted]"),
+            (
+                "token refreshed for ana: abc123def456",
+                "token refreshed for ana: [redacted]",
+            ),
+            (
+                "password for ana changed to hunter2",
+                "password for ana changed to [redacted]",
+            ),
+            (
+                "password changed from old1234 to hunter2",
+                "password changed from old1234 to [redacted]",
+            ),
+            ("creds=ana:hunter2", "creds=ana:[redacted]"),
+            ("login(ana, hunter2)", "login(ana, [redacted])"),
+            ("login('ana','hunter2')", "login('ana','[redacted]')"),
+            ("your code is %d 482913", "your code is %d [redacted]"),
+            ("Bearer abc123def456", "Bearer [redacted]"),
+            (seed_is.as_str(), "seed is [redacted]"),
+            (seed_joined.as_str(), "seed=[redacted]"),
+            (seed_placeholder.as_str(), "seed %s [redacted]"),
+            (seed_numbered.as_str(), "seed [redacted]"),
+            (seed_items.as_str(), "seed,[redacted]"),
+            (seed_nested.as_str(), "[seed,[[redacted]]]"),
+            (seed_then.as_str(), "seed [redacted] loaded"),
+            (seed_quoted.as_str(), "seed \"[redacted]\""),
+            (seed_array.as_str(), "seed [redacted]"),
+            (seed_js.as_str(), "seed ['[redacted]']"),
+            (seed_longer.as_str(), "seed [redacted] xy"),
+        ] {
+            let mut r = Redactor::new();
+            assert_eq!(worker_text(&mut r, text), masked, "{text}");
+            shape_read_after_the_filter(text);
+        }
+        for text in [
+            // Counts and words.
+            "wrong password 3 times",
+            "otp 42 sent",
+            "Password changed.",
+            "password reset: done",
+            "password reset\u{2026} sent",
+            // What happened, and the rest of a sentence after it.
+            "token refreshed in 250ms",
+            "token refreshed 250ms ago",
+            "token refreshed 3 times",
+            "password changed 2 days ago",
+            "token refreshed 2026-12-28T10:00:00Z",
+            "otp sent to ana",
+            "otp sent: check your phone",
+            "token expired: please sign in again",
+            "token type: Bearer",
+            "token error: invalid_grant",
+            "token length: 32",
+            "token issued: 2026-12-28T10:00:00Z",
+            "password required 8chars",
+            "password expired 2026-12-01",
+            "User entered wrong password 3 times",
+            "seed phrase generated",
+            // Plain words after a placeholder of longer prose.
+            "user %s changed the password %s ana ok",
+            "user %s logged in with password %s",
+            // Not a user and a password.
+            "creds for ana",
+            "credentials loaded 3",
+            "creds expire 2027-01-01",
+            "credentials saved to disk",
+            "creds refreshed in 250ms",
+            // Not a Basic credential.
+            "basic auth enabled",
+            "basic dXNlcg==",
+            "Basic authentication failed",
+            // Arrays of names, and plain words.
+            "password,email,name",
+            "1,a",
+            "tokens,42",
+            // Other codes.
+            "exit code 1234",
+            "error code 10061",
+            "code 42",
+            "status code 200",
+            "code abc",
+            // Not a wallet's words.
+            "seed data loaded",
+            "seed 42",
+            "seed abandon ability able about above absent absorb abstract absurd abuse access",
+            // Over-masking found in the review of #129.
+            "Your code 2048 lines long",
+            "token expired: 20261228T101500Z",
+            "token fetched 2001",
+            "login took 250ms",
+            "login requires 2fa",
+            "signin via sso2",
+            "login at 10:00",
+            "auth via https://x.test/a:b",
+            "token signed RS256",
+            "token refreshed 1.5s before expiry",
+            "token refreshed x2",
+            "token refreshed #3",
+            "token received HTTP/1.1 200",
+            "key generated RSA-2048",
+            "key rotated kid-2026-12",
+            "token refreshed user_42",
+            "session refreshed: expires_at=1798339153",
+            "token ttl: 3600",
+            "token alg: RS256",
+            "password policy: min8",
+            "credentials provider aws_sso",
+            "credentials region us-east-1",
+            "creds store /tmp/creds.json",
+            "credentials file ~/.aws/credentials",
+            "code 1006 abnormal closure",
+            "code: 10061 connection refused",
+            "the code 1234 is deprecated",
+            "new code 2048 deployed",
+            "Error code is 1234",
+            "columns: id,name,password,created_at",
+            "password,8",
+            "token,1,2,3",
+            "seed data for every user and order from the main table now again",
+            "seed users from the fixture file then start the app and run tests",
+        ] {
+            let mut r = Redactor::new();
+            assert_eq!(worker_text(&mut r, text), text);
+            shape_read_after_the_filter(text);
+            assert_eq!(r.count(), 0, "{text}");
+        }
+    }
+
+    /// Review of #129: every reading of a word looks a bounded number of
+    /// words ahead, so the words that start one, repeated, cost no more than
+    /// their length (`seed seed seed …` took 3.7 s for 50 KB, quadratic):
+    /// four times the text takes about four times the time, not sixteen.
+    #[test]
+    fn worker_text_of_repeated_labels_is_linear() {
+        let time = |text: &str| {
+            let started = std::time::Instant::now();
+            let _ = worker_text(&mut Redactor::new(), text);
+            started.elapsed().as_secs_f64()
+        };
+        let mut slow = Vec::new();
+        for (unit, then) in [
+            "seed ",
+            "seed abandon ",
+            "code is ",
+            "code 1234 ",
+            "creds ana ",
+            "login with ",
+            "token refreshed to ",
+            "password for ana: ",
+            "password '",
+            "secret: correct ",
+            "password,,",
+            "otp sent to ",
+            "user %s password %s ",
+            "seed 1. abandon ",
+            "seed,abandon,",
+            "creds,ana,",
+            "login(ana, ",
+            "Bearer ",
+        ]
+        .iter()
+        .map(|unit| (unit.to_string(), String::new()))
+        .chain(
+            // Placeholders, then the words after the format string: each
+            // word is given to its placeholder once (it was read once for
+            // every placeholder before it, 10 s for 200 KB).
+            [
+                ("token refreshed %s ", "abc123def "),
+                ("password for %s is %s ", "abc123def "),
+                ("login %s / %s ", "abc123def "),
+                ("user %s logged in with password %s ", "x1y2z3abc "),
+                ("your code is %d ", "482913 "),
+            ]
+            .iter()
+            .map(|(format, word)| (format.to_string(), word.to_string())),
+        ) {
+            let text = |size: usize| {
+                if then.is_empty() {
+                    unit.repeat(size / unit.len())
+                } else {
+                    format!(
+                        "{}{}",
+                        unit.repeat(size / 2 / unit.len()),
+                        then.repeat(size / 2 / then.len())
+                    )
+                }
+            };
+            let (half, whole) = (text(12_500), text(50_000));
+            // The best of three, so a busy machine slows neither alone.
+            let best = |text: &str| (0..3).map(|_| time(text)).fold(f64::MAX, f64::min);
+            let (half, whole) = (best(&half), best(&whole));
+            if whole > 0.05 && whole / half > 8.0 {
+                slow.push(format!(
+                    "{unit:?} {then:?}: 12.5 KB {half:.3} s, 50 KB {whole:.3} s"
+                ));
+            }
+        }
+        // A page's console call of many placeholders and as many arguments.
+        let call = |size: usize| {
+            let count = size / 30;
+            let mut args = vec![json!({"type": "string", "value": "token refreshed %s ".repeat(count)})];
+            args.extend((0..count).map(|_| json!({"type": "string", "value": "abc123def"})));
+            json!({"type": "log", "args": args})
+        };
+        let time_call = |size: usize| {
+            (0..3)
+                .map(|_| {
+                    let mut params = call(size);
+                    let started = std::time::Instant::now();
+                    let _ = Redactor::new().redact_cdp_event("Runtime.consoleAPICalled", &mut params);
+                    started.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let (half, whole) = (time_call(12_500), time_call(50_000));
+        if whole > 0.05 && whole / half > 8.0 {
+            slow.push(format!("page call: 12.5 KB {half:.3} s, 50 KB {whole:.3} s"));
+        }
+        assert!(slow.is_empty(), "{slow:#?}");
+    }
+
     /// Through one session, what the worker pass masks is not remembered: a
     /// name such as `token:` remembered would be masked in every event
     /// after, and the `key: value` pass would no longer see the key.
@@ -1782,6 +3846,13 @@ mod tests {
                 super::secret_named_at_end(word).filter(|_| super::may_name_a_secret(word)),
                 "{word:?}"
             );
+            // A word that names a secret passes the page console filter.
+            if super::name_in_word(word).is_some() {
+                assert!(
+                    super::may_hold_a_shape(&[json!({"type": "string", "value": word})]),
+                    "{word:?}"
+                );
+            }
         }
     }
 
