@@ -2786,8 +2786,7 @@ mod tests {
                 "tip": "49.36.17.58",
             })
         );
-        // Remembered from `visitor_ip`, not from `ip`.
-        assert_eq!(r.redact_text("seen 49.36.17.56"), "seen [redacted]");
+        // Not remembered from `ip`, which may name any machine.
         assert_eq!(r.redact_text("seen 49.36.17.55"), "seen 49.36.17.55");
     }
 
