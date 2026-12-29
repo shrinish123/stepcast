@@ -310,11 +310,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     reply({ recording: recorder.sessions.has(tabId) });
     return false;
   }
-  if (message?.stepcast === 'step' || message?.stepcast === 'frame') {
+  if (message?.stepcast === 'step' || message?.stepcast === 'frame' || message?.stepcast === 'custom' || message?.stepcast === 'posts') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
     if (message.stepcast === 'step') recorder.onStep(tabId, message);
-    else recorder.onFrameLoaded(tabId);
+    else if (message.stepcast === 'custom') recorder.onCustom(tabId, message, { frameId: sender.frameId, origin: sender.origin ?? '' });
+    // content/custom-log.js asks, in a new document, only for the answer below.
+    else if (message.stepcast === 'frame') recorder.onFrameLoaded(tabId);
     // A listener in a tab that is not recorded (its disarm never reached it) disarms itself.
     reply({ recording: recorder.sessions.has(tabId) });
     return false;

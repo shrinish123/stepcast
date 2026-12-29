@@ -5,7 +5,7 @@
 
 use super::assets::Assets;
 use super::embed::{Image, Webm};
-use super::model::{self, Entry, Recording, Request};
+use super::model::{self, Entry, Recording, Request, repeat_counts};
 use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
@@ -241,6 +241,14 @@ pub struct TimelineRow {
     /// The element as a short selector, after the title: `button#go`,
     /// `[data-testid="pay"]`; empty when the element has neither.
     pub selector: String,
+    /// Identical steps that follow this one and are folded under it, and
+    /// which they are: `steps 2–3`.
+    pub more: usize,
+    pub folds: String,
+    /// One of those folded steps.
+    pub repeat: bool,
+    /// Says that the row is not an act of the person's.
+    pub tag: Option<String>,
 }
 
 /// A problem's mark under the replay's position bar: when, what, and the
@@ -1002,7 +1010,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
     // A step shows its page only when it is not the one already shown.
     let mut page = rec.url.as_str();
     let mut rows = Vec::with_capacity(rec.timeline.len());
-    for entry in &rec.timeline {
+    for (entry, repeats) in rec.timeline.iter().zip(repeat_counts(&rec.timeline)) {
         let plain = |marker: &str, class, title: String| TimelineRow {
             at: (entry.at() - start).round() as i64,
             time: relative(entry.at(), start),
@@ -1015,6 +1023,10 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             typed: None,
             title_after: String::new(),
             selector: String::new(),
+            more: 0,
+            folds: String::new(),
+            repeat: false,
+            tag: None,
         };
         let row = match entry {
             Entry::Step {
@@ -1075,6 +1087,13 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 };
                 TimelineRow {
                     numbered: true,
+                    more: repeats.saturating_sub(1),
+                    folds: match repeats {
+                        0 | 1 => String::new(),
+                        2 => format!("step {}", number + 1),
+                        _ => format!("steps {}–{}", number + 1, number + repeats - 1),
+                    },
+                    repeat: repeats == 0,
                     full_title,
                     detail,
                     typed,
@@ -1090,6 +1109,16 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             // Not numbered: a note is not a step.
             // The dashed marker says it is a note; screen readers hear "Note".
             Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT)),
+            Entry::Event {
+                name, data, target, ..
+            } => TimelineRow {
+                detail: truncate(data, MAX_TIMELINE_TEXT),
+                tag: Some(match target {
+                    Some(target) => format!("Page event from {} {}", target.label(), target.origin),
+                    None => "Page event".into(),
+                }),
+                ..plain("", "event", truncate(name, MAX_TIMELINE_TEXT))
+            },
             // A page change no step of the person's made (a redirect, an app
             // moving on) is not a step; one a click made is that click's.
             Entry::Navigation { url, .. } => {
