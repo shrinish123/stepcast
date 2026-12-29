@@ -41,21 +41,17 @@ const KNOWN: [&str; 16] = [
     "Target.notRecorded",
 ];
 
+/// Whether `method` is one of a WebSocket's events.
+pub(super) fn is_websocket(method: &str) -> bool {
+    websocket::EVENTS.contains(&method)
+}
+
 /// Whether stepcast stores events of type `method`.
 pub(super) fn is_known(method: &str) -> bool {
     KNOWN.contains(&method) || websocket::EVENTS.contains(&method)
 }
 
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
-    // What a socket's events make remembered is kept apart, with a budget
-    // of its own, so a chatty socket never pushes out the rest's.
-    if websocket::EVENTS.contains(&method) {
-        return r.reading_frame(|r| redact_fields(r, method, params));
-    }
-    redact_fields(r, method, params)
-}
-
-fn redact_fields(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
     let Some(fields) = params.as_object_mut() else {
         return Verdict::Drop;
     };

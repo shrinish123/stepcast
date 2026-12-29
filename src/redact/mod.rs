@@ -333,18 +333,18 @@ impl Redactor {
                     .iter()
                     .any(|known| known.len() > piece.len() && known.contains(piece));
                 if !inside_known {
-                    self.deferred.push((piece.to_string(), recall, Kept::Apart));
+                    let kept = if self.in_frame { Kept::Frames } else { Kept::Apart };
+                    self.deferred.push((piece.to_string(), recall, kept));
                 }
             }
         } else if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
             for piece in secret.split(MASK) {
-                self.memory
-                    .remember(piece.trim_matches(|c: char| !c.is_alphanumeric()), recall);
+                self.remember(piece.trim_matches(|c: char| !c.is_alphanumeric()), recall);
             }
         } else {
-            self.memory.remember(secret, recall);
+            self.remember(secret, recall);
         }
         self.count += 1;
         MASK.to_string()
@@ -362,17 +362,23 @@ impl Redactor {
         !self.second_reading_forgets
     }
 
+    /// Remembers a value the ordinary rules masked: with the others, or
+    /// apart while a WebSocket event is read ([`Self::reading_frame`]).
+    fn remember(&mut self, value: &str, recall: Recall) {
+        if self.in_frame {
+            self.memory.remember_from_frames(value, recall);
+        } else {
+            self.memory.remember(value, recall);
+        }
+    }
+
     /// Runs `read` on a WebSocket message: what it masks is remembered apart,
     /// with a budget of its own ([`SecretMemory::remember_from_frames`]), so
     /// the messages of a chatty socket never push out what the rest of the
     /// session made remembered.
     pub(super) fn reading_frame<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let was = std::mem::replace(&mut self.in_frame, true);
-        let adding = std::mem::replace(&mut self.adding, true);
-        self.restoring(read, |r| {
-            r.in_frame = was;
-            r.adding = adding;
-        })
+        self.restoring(read, |r| r.in_frame = was)
     }
 
     /// Runs `pass`, one that masks more than the ordinary rules do and
@@ -1252,6 +1258,9 @@ impl Redactor {
             };
         }
         self.guarded(|r| {
+            // What a socket's events make remembered is kept apart, with a
+            // budget of its own, so a chatty socket never pushes out the rest's.
+            r.in_frame = cdp::is_websocket(method);
             let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
             let was = r.aws_event;
             r.aws_event = was || aws;
