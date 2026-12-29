@@ -103,7 +103,7 @@ impl Redactor {
             // The URLs in it are the page's too: the fonts and images it
             // names can come after it.
             kept.insert("type".into(), "text/css".into());
-            let text = stylesheet_asset(page, text)?;
+            let text = stylesheet_asset(page, text, &mut |prelude| self.prelude_redacted(prelude))?;
             let text = self.css_strings_redacted(&text).unwrap_or(text);
             kept.insert("text".into(), self.redact_css_owned(text).into());
         } else {
@@ -155,11 +155,13 @@ impl Redactor {
     /// string is the CSS pass's.
     fn css_strings_redacted(&mut self, css: &str) -> Option<String> {
         // A quoted string, escapes and line continuations (`\` and a line
-        // break) included; group 1 or 2 is its text. A comment matches too,
+        // break, CRLF as one) included; group 1 or 2 is its text. A comment matches too,
         // with neither group.
         static STRING: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"/\*(?s:.*?)\*/|"((?:[^"\\\n]|\\(?s:.))*)"|'((?:[^'\\\n]|\\(?s:.))*)'"#)
-                .expect("CSS string pattern is valid")
+            Regex::new(
+                r#"/\*(?s:.*?)\*/|"((?:[^"\\\n]|\\(?:\r\n|(?s:.)))*)"|'((?:[^'\\\n]|\\(?:\r\n|(?s:.)))*)'"#,
+            )
+            .expect("CSS string pattern is valid")
         });
         let mut spliced = super::Splice::default();
         for caps in STRING.captures_iter(css) {
@@ -199,6 +201,47 @@ impl Redactor {
             };
             spliced.replace(text.range(), was, Some(now));
         }
+        let strings = spliced.apply(css);
+        let current = strings.as_deref().unwrap_or(css);
+        self.css_escapes_outside_strings_redacted(current).or(strings)
+    }
+
+    /// The selector or at-rule before a block of a stylesheet through the
+    /// text pass, when it holds what the pass reads as data (`=`, `: `, a
+    /// quote): junk before a rule (`api_key=SECRET .a`) is masked.
+    fn prelude_redacted(&mut self, prelude: &str) -> String {
+        if prelude.contains(['=', '"', '\'']) || prelude.contains(": ") {
+            self.redact_text(prelude)
+        } else {
+            prelude.to_string()
+        }
+    }
+
+    /// `css` with each unquoted `url(…)` and custom property value that has
+    /// escapes in it read as the page reads it, and masked whole if the text
+    /// pass finds anything in that reading; `None` when nothing changes.
+    fn css_escapes_outside_strings_redacted(&mut self, css: &str) -> Option<String> {
+        static ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)url\(\s*([^"'()\s]*\\[^)]*?)\s*\)|--[a-z0-9_-]+\s*:([^;{}"']*\\[^;{}"']*)"#)
+                .expect("escaped CSS pattern is valid")
+        });
+        if !css.contains('\\') {
+            return None;
+        }
+        let mut spliced = super::Splice::default();
+        for caps in ESCAPED.captures_iter(css) {
+            let Some(value) = caps.get(1).or_else(|| caps.get(2)) else {
+                continue;
+            };
+            let read = super::css_unescape(value.as_str());
+            if self.redact_text(&read) != read {
+                spliced.replace(
+                    value.range(),
+                    value.as_str(),
+                    Some(crate::redact::MASK.to_string()),
+                );
+            }
+        }
         spliced.apply(css)
     }
 }
@@ -212,8 +255,8 @@ impl Redactor {
 /// `font`, a custom property; see [`families_named`]), as an icon font's
 /// are; a face that is not shaped as allowed is left out. `None` when
 /// nothing is left, or when it comes to more than [`MAX_ASSET_BYTES`].
-fn stylesheet_asset(page: &ReplayPage, css: &str) -> Option<String> {
-    let css = rules_only(&without_comments(css));
+fn stylesheet_asset(page: &ReplayPage, css: &str, prelude: &mut dyn FnMut(&str) -> String) -> Option<String> {
+    let css = rules_only(&without_cdo_cdc(&without_comments(css)), prelude);
     let mut own = std::collections::HashSet::new();
     families_named(&css, |family| {
         own.insert(super::family_key(family));
@@ -244,22 +287,73 @@ fn stylesheet_asset(page: &ReplayPage, css: &str) -> Option<String> {
 }
 
 /// At-rules whose block is a list of rules, read as the top level is.
-const RULE_LIST_AT_RULES: [&str; 7] = [
+const RULE_LIST_AT_RULES: [&str; 6] = [
     "@media",
     "@supports",
     "@layer",
     "@container",
     "@document",
-    "@scope",
     "@starting-style",
 ];
+
+/// The at-rule statements (ended by `;`) a stylesheet keeps.
+const AT_RULE_STATEMENTS: [&str; 4] = ["@import", "@charset", "@namespace", "@layer"];
+
+/// Whether `text` (trimmed, lowercase) starts with the at-rule `name`, whole.
+fn starts_with_at_rule(text: &str, name: &str) -> bool {
+    text.starts_with(name) && !text[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// `css`, which has no comments, without the `<!--` and `-->` that HTML once
+/// needed around a stylesheet, wherever they are outside strings and blocks
+/// (the CSSOM drops them there).
+fn without_cdo_cdc(css: &str) -> String {
+    if !css.contains("<!--") && !css.contains("-->") {
+        return css.to_string();
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                i += string_end(&css[i..], quote as char) + 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'<' if depth == 0 && css[i..].starts_with("<!--") => {
+                out.push_str(&css[last..i]);
+                i += 4;
+                last = i;
+            }
+            b'-' if depth == 0 && css[i..].starts_with("-->") => {
+                out.push_str(&css[last..i]);
+                i += 3;
+                last = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&css[last.min(css.len())..]);
+    out
+}
 
 /// `css`, which has no comments, with what the CSSOM keeps of it outside
 /// rules: a statement at the level of a list of rules that ends with `;`
 /// and is not an at-rule (`api_key=SECRET;`) is left out, and so is
 /// whatever follows the last rule. The rule lists of [`RULE_LIST_AT_RULES`]
 /// are read the same way; every other block is kept as it is.
-fn rules_only(css: &str) -> String {
+fn rules_only(css: &str, prelude: &mut dyn FnMut(&str) -> String) -> String {
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
     let mut start = 0;
@@ -282,7 +376,11 @@ fn rules_only(css: &str) -> String {
             }
             b';' if depth <= 0 => {
                 let statement = &css[start..=i];
-                if statement.trim_start().starts_with('@') {
+                let at = statement.trim_start().to_ascii_lowercase();
+                if AT_RULE_STATEMENTS
+                    .iter()
+                    .any(|name| starts_with_at_rule(&at, name))
+                {
                     out.push_str(statement);
                 }
                 i += 1;
@@ -291,24 +389,28 @@ fn rules_only(css: &str) -> String {
             }
             b'{' if depth <= 0 => {
                 let end = block_end(css, i + 1);
-                let prelude = &css[start..i];
-                let at = prelude.trim_start().to_ascii_lowercase();
-                let list = RULE_LIST_AT_RULES.iter().any(|name| {
-                    at.starts_with(name)
-                        && !at[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
-                });
+                let head = &css[start..i];
+                let at = head.trim_start().to_ascii_lowercase();
+                let list = RULE_LIST_AT_RULES
+                    .iter()
+                    .any(|name| starts_with_at_rule(&at, name));
+                // A block with no selector or at-rule before it is nothing.
+                if !head.trim().is_empty() {
+                    out.push_str(&prelude(head));
+                    out.push('{');
+                    let body_end = end.min(css.len());
+                    if list {
+                        out.push_str(&rules_only(&css[i + 1..body_end], prelude));
+                    } else {
+                        out.push_str(&css[i + 1..body_end]);
+                    }
+                    if end < css.len() {
+                        out.push('}');
+                    }
+                }
                 if end >= css.len() {
                     // Never closed: the CSSOM closes it at the end.
-                    out.push_str(&css[start..]);
                     return out;
-                }
-                if list {
-                    out.push_str(prelude);
-                    out.push('{');
-                    out.push_str(&rules_only(&css[i + 1..end]));
-                    out.push('}');
-                } else {
-                    out.push_str(&css[start..=end]);
                 }
                 i = end + 1;
                 start = i;
@@ -1706,7 +1808,7 @@ mod tests {
             let start = std::time::Instant::now();
             families_named(&css, |_| {});
             let _ = rebuilt(&css);
-            let _ = stylesheet_asset(&ReplayPage::new(), &css);
+            let _ = stylesheet_asset(&ReplayPage::new(), &css, &mut |p| p.to_string());
             let took = start.elapsed();
             assert!(took < limit, "{name}: {took:?}");
         }
@@ -1817,30 +1919,81 @@ mod tests {
         }
     }
 
+    /// [`rules_only`] with the preludes as they are.
+    fn rules(css: &str) -> String {
+        rules_only(&without_cdo_cdc(css), &mut |prelude| prelude.to_string())
+    }
+
     #[test]
     fn what_is_outside_a_cdn_stylesheets_rules_is_left_out() {
         assert_eq!(
-            rules_only(
+            rules(
                 "api_key=SECRETJ1; .a{color:red} @charset \"utf-8\"; password: hunter2; .b{x:y} trailing SECRETJ2"
             ),
             " .a{color:red} @charset \"utf-8\"; .b{x:y}"
         );
         // In a list of rules, the same; in a rule's own block, nothing changes.
         assert_eq!(
-            rules_only("@media (min-width:1px){token=SECRETJ3; .a{b:c}} .d{e:f; g}"),
+            rules("@media (min-width:1px){token=SECRETJ3; .a{b:c}} .d{e:f; g}"),
             "@media (min-width:1px){ .a{b:c}} .d{e:f; g}"
         );
+        // Only the at-rule statements a stylesheet keeps; no block without a
+        // selector; `@scope`, whose block holds declarations, whole.
+        assert_eq!(
+            rules(
+                "@import \"a.css\"; @namespace svg url(x); @layer a, b; @secret SECRETJ4; @layering x; .a{b:c}"
+            ),
+            "@import \"a.css\"; @namespace svg url(x); @layer a, b; .a{b:c}"
+        );
+        assert_eq!(rules("{api_key:SECRETJ5} .a{b:c}"), " .a{b:c}");
+        assert_eq!(
+            rules("@scope (.card){color:red; .t{b:c}}"),
+            "@scope (.card){color:red; .t{b:c}}"
+        );
+        // `<!--` and `-->` around a sheet go, outside strings and blocks.
+        assert_eq!(rules("<!-- .a{b:c} -->"), " .a{b:c} ");
+        assert_eq!(
+            rules(".a::after{content:\"<!--\"}"),
+            ".a::after{content:\"<!--\"}"
+        );
         // A `;` in a string, in parentheses or a block never closed.
-        assert_eq!(rules_only(".a[x=\";\"]{b:c}"), ".a[x=\";\"]{b:c}");
-        assert_eq!(rules_only(".a{b:url(x;y)"), ".a{b:url(x;y)");
+        assert_eq!(rules(".a[x=\";\"]{b:c}"), ".a[x=\";\"]{b:c}");
+        assert_eq!(rules(".a{b:url(x;y)"), ".a{b:url(x;y)");
         let href = "https://cdn.test/app.css";
-        let mut r = Redactor::new();
-        let mut page = page_linking(&mut r, href, "");
-        let css = "api_key=SECRETJ1; .a{color:red}";
-        let kept = r
-            .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
-            .unwrap();
-        assert_eq!(kept["data"]["payload"]["text"], " .a{color:red}");
+        for (css, kept_text) in [
+            ("api_key=SECRETJ1; .a{color:red}", " .a{color:red}"),
+            // Junk in a selector (no `;` to end it) gets the text pass.
+            ("api_key=SECRETJ6 .a{color:red}", ""),
+        ] {
+            let mut r = Redactor::new();
+            let mut page = page_linking(&mut r, href, "");
+            let kept = r
+                .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+                .unwrap();
+            let text = kept["data"]["payload"]["text"].as_str().unwrap();
+            assert!(!text.contains("SECRETJ"), "{css} -> {text}");
+            if !kept_text.is_empty() {
+                assert_eq!(text, kept_text);
+            }
+        }
+    }
+
+    #[test]
+    fn escapes_outside_strings_and_crlf_continuations_in_a_cdn_stylesheet_are_read() {
+        let href = "https://cdn.test/app.css";
+        for css in [
+            ".a::after{content:\"api_\\\r\nkey=SECRETE3\"}",
+            ":root{--k:\\61 pi_key\\3d SECRETE4}",
+            ".a{background:url(https://cdn.test/a.png\\3f token\\3d SECRETE5)}",
+        ] {
+            let mut r = Redactor::new();
+            let mut page = page_linking(&mut r, href, "");
+            let kept = r
+                .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+                .unwrap();
+            let text = kept["data"]["payload"]["text"].as_str().unwrap();
+            assert!(!text.contains("SECRET"), "{css:?} -> {text:?}");
+        }
     }
 
     #[test]

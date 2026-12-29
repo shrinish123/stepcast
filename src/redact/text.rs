@@ -133,6 +133,17 @@ pub(super) enum TextKind {
 /// timestamps (1…). Each window is checked in constant time from sums kept
 /// as it grows, so a long run of short groups costs no more than its length.
 fn card_spans(text: &str) -> Vec<Range<usize>> {
+    card_spans_joined(text, true)
+}
+
+/// [`card_spans`] with `.` joining no groups: for SVG geometry, whose
+/// fractions (`229.232 0 0 229.232`) are numbers of their own.
+pub(super) fn card_spans_without_dots(text: &str) -> Vec<Range<usize>> {
+    card_spans_joined(text, false)
+}
+
+/// [`card_spans`], with `.` joining groups or not (`dots`).
+fn card_spans_joined(text: &str, dots: bool) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     // Fewer than 13 digits in all: no card. Most text stops here.
     if bytes.iter().filter(|b| b.is_ascii_digit()).nth(12).is_none() {
@@ -156,7 +167,7 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             }
             run.groups.push(start..i);
             digits += i - start;
-            match separator_len(bytes, i) {
+            match separator_len(bytes, i).filter(|_| dots || bytes[i] != b'.') {
                 Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => i += len,
                 _ => break,
             }

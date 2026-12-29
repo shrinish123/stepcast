@@ -2053,88 +2053,12 @@ const SVG_SHAPES: [&str; 26] = [
     "textpath",
 ];
 
-/// Where a card number is in SVG geometry: a run of 13 to 19 digits in
-/// groups apart by one space or `-` each, with no `.` touching it, that
-/// passes the Luhn check (`4111 1111 1111 1111`). A fraction's digits
-/// (`229.232 0 0 229.232`) are never part of one.
-fn geometry_card_spans(text: &str) -> Vec<std::ops::Range<usize>> {
-    let bytes = text.as_bytes();
-    // The groups of digits, and whether each is joined to the one before by
-    // one space or `-`.
-    let mut groups: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let joined = groups
-            .last()
-            .is_some_and(|(last, _)| last.end + 1 == start && matches!(bytes[last.end], b' ' | b'-'));
-        groups.push((start..i, joined));
-    }
-    let mut spans = Vec::new();
-    let mut first = 0;
-    while first < groups.len() {
-        let start = groups[first].0.start;
-        // A fraction's digits start no card.
-        if start > 0 && bytes[start - 1] == b'.' {
-            first += 1;
-            continue;
-        }
-        let mut digits = Vec::new();
-        let mut found = None;
-        for (index, (range, joined)) in groups.iter().enumerate().skip(first) {
-            if index > first && !joined {
-                break;
-            }
-            digits.extend(bytes[range.clone()].iter().map(|b| b - b'0'));
-            if digits.len() > 19 {
-                break;
-            }
-            let touches_dot = bytes.get(range.end) == Some(&b'.');
-            if digits.len() >= 13 && !touches_dot && luhn(&digits) {
-                found = Some((index, range.end));
-            }
-        }
-        match found {
-            Some((last, end)) => {
-                spans.push(start..end);
-                first = last + 1;
-            }
-            None => first += 1,
-        }
-    }
-    spans
-}
-
-/// Whether `digits` pass the Luhn check.
-fn luhn(digits: &[u8]) -> bool {
-    let sum: u32 = digits
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(i, &d)| {
-            let d = u32::from(d);
-            if i % 2 == 1 {
-                if d * 2 > 9 { d * 2 - 9 } else { d * 2 }
-            } else {
-                d
-            }
-        })
-        .sum();
-    sum % 10 == 0
-}
-
 impl Redactor {
-    /// SVG geometry ([`is_geometry`]) with any card number in it masked
-    /// ([`geometry_card_spans`]), the rest as drawn.
+    /// SVG geometry ([`is_geometry`]) with any card number in it masked,
+    /// found as everywhere else but that `.` joins no digits (a fraction is
+    /// a number of its own), the rest as drawn.
     fn cards_in_geometry_masked(&mut self, text: String) -> String {
-        let spans = geometry_card_spans(&text);
+        let spans = super::text::card_spans_without_dots(&text);
         if spans.is_empty() {
             return text;
         }
@@ -2271,6 +2195,21 @@ mod tests {
                 "matrix(0.70710678 0.70710678 -0.70710678 0.70710678 12 -4.97) rotate(45 12 12)",
             ),
             ("viewBox", "0 0 1024 1024"),
+            // YouTube's search icon and dev.to's: digit runs that a card
+            // number never starts with.
+            ("d", "M11 4a7 7 0 110 14 7 7 0 010-14Z"),
+            (
+                "d",
+                "M20.87 20.17l-5.59-5.59C16.35 13.35 17 11.75 17 10c0-3.87-3.13-7-7-7s-7 3.13-7 7 3.13 7 7 7c1.75 0 3.35-.65 4.58-1.71l5.59 5.59.7-.71zM10 16c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6z",
+            ),
+            ("points", "0 0 100 0 100 100 0 100 50 50"),
+            ("points", "10 10 20 20 30 30 40 40 50 50 60 60"),
+            ("points", "0 40 40 40 40 80 80 80 80 120 120 120 120 160"),
+            ("d", "M0 0 0 0 0 0 0 0 0 0 0 0 0z"),
+            ("d", "M10 20 30 40 50 60 70 80z"),
+            ("d", "M1 2 3 4 5 6 7 8 9 1 2 3 4 5z"),
+            ("values", "0;1;0;1;0;1;0;1;0;1;0;1;0"),
+            ("stroke-dasharray", "4 4 4 4 4 4 4 4 4 4 4 4 4 4"),
         ];
         // Not geometry, or a card number in it: masked, as on main.
         let redacted = [
@@ -2306,6 +2245,38 @@ mod tests {
             let out = attributes(name, value);
             assert_ne!(out, value, "{name}={value}");
         }
+        // At least as strict as main, which ran the text pass on each: a
+        // card it masked is masked, however its groups are apart, but for
+        // a `.` (a fraction is a number of its own, and stays).
+        for value in [
+            "M4111  1111 1111 1111",
+            "M4111\t1111\t1111\t1111",
+            "M4111\n1111\n1111\n1111",
+            "M4111 1111,1111 1111",
+            "M4111 -1111 1111 1111",
+            "M4111+1111+1111+1111",
+            "M 1.5 4111 1111 1111 1111",
+            "M1.4111 1111 1111 1111",
+            "M4111 1111 1111 1111.5",
+            "M4111 1111 1111 1111L2 2",
+            "M 9 4111 1111 1111 1111",
+            "M 0 0 4111 1111 1111 1111",
+            "M4111,1111,1111,1111",
+        ] {
+            let main = Redactor::new().redact_text(value);
+            let out = attributes("d", value);
+            if main != value {
+                assert!(
+                    out.contains(MASK) && !out.contains("4111"),
+                    "{value:?} -> {out:?} (main: {main:?})"
+                );
+            }
+        }
+        // Only the card is masked, not the numbers before it.
+        assert_eq!(
+            attributes("d", "M 0 0 4111 1111 1111 1111"),
+            format!("M 0 0 {MASK}")
+        );
         // Only the card is masked: the drawing around it is kept.
         assert_eq!(
             attributes("d", "M2 3L4111 1111 1111 1111 9.5 1z"),
