@@ -32,9 +32,12 @@
 //   (headless Chrome returns its last picture over and over) is asked less
 //   often, down to once every POLL_MAX_INTERVAL_MS, except for ACTIVITY_MS
 //   after a step or a new page (VideoCapture.activity). A tab
-//   recorded without the debugger (src/recorder.js) has neither: its
-//   video, if it was filmed that way, stops when the debugger goes, and
-//   one that would start that way does not start.
+//   recorded without the debugger (src/recorder.js) has neither: a video
+//   filmed that way pauses when the debugger goes (another extension's
+//   frame, a password manager's, came into the page), holding its last
+//   picture, and goes on when the recorder gets the debugger back; one not
+//   back within RESUME_WINDOW_MS stops, with the reason. One that would
+//   start that way does not start.
 //
 // What survives what: the document keeps encoding if the worker is
 // suspended, but the worker cannot be suspended while it records (the host
@@ -55,6 +58,12 @@ import {
   VIDEO_TARGET,
   captureSize,
 } from './video-format.js';
+
+/**
+ * How long a screencast whose debugger went waits for it to come back
+ * (src/recorder.js asks for it again) before the video stops.
+ */
+export const RESUME_WINDOW_MS = 60_000;
 
 /** Cancels the screencast acknowledgements of `recording` still waiting. */
 function clearAcks(recording) {
@@ -167,15 +176,19 @@ class Recording {
     /** Screencast frames that came, and resolves the wait for the next one. */
     this.screencastFrames = 0;
     this.nextScreencast = null;
+    /** Whether the screencast waits for its debugger to come back (see VideoCapture.debuggerLost), and its time limit. */
+    this.paused = false;
+    this.resumeTimer = null;
   }
 }
 
 export class VideoCapture {
-  /** @param {{startTimeoutMs?: number, stopTimeoutMs?: number}} [timeouts] for tests */
+  /** @param {{startTimeoutMs?: number, stopTimeoutMs?: number, resumeWindowMs?: number}} [timeouts] for tests */
   constructor(timeouts = {}) {
     this.timeouts = {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       stop: timeouts.stopTimeoutMs ?? STOP_TIMEOUT_MS,
+      resume: timeouts.resumeWindowMs ?? RESUME_WINDOW_MS,
     };
     /** @type {Map<string, Recording>} by session ID */
     this.recordings = new Map();
@@ -276,7 +289,7 @@ export class VideoCapture {
    * A shown tab gets the screencast's own frames.
    */
   pollWhileHidden(recording) {
-    const live = () => this.recordings.get(recording.id) === recording && !recording.stopping;
+    const live = () => this.recordings.get(recording.id) === recording && !recording.stopping && !recording.paused;
     let interval = POLL_INTERVAL_MS;
     const tick = async () => {
       recording.pollTimer = null;
@@ -316,7 +329,7 @@ export class VideoCapture {
    */
   activity(sessionId) {
     const recording = this.recordings.get(sessionId);
-    if (!recording?.pollTick || recording.stopping) return;
+    if (!recording?.pollTick || recording.stopping || recording.paused) return;
     recording.busyUntil = Date.now() + ACTIVITY_MS;
     if (recording.ticking || recording.pollTimer === null) return;
     if (recording.pollDueAt > Date.now() + ACTIVITY_DELAY_MS) this.schedulePoll(recording, ACTIVITY_DELAY_MS);
@@ -403,6 +416,7 @@ export class VideoCapture {
       recording.stopping = true;
       clearAcks(recording);
       clearTimeout(recording.pollTimer);
+      clearTimeout(recording.resumeTimer);
       if (recording.source === 'screencast') {
         chrome.debugger.sendCommand(recording.target, 'Page.stopScreencast').catch(() => {});
       }
@@ -421,12 +435,58 @@ export class VideoCapture {
 
   /**
    * The debugger of a session's tab is gone: a screencast, which comes
-   * through it, stops with `reason`; tab capture goes on without it.
+   * through it, pauses, the document repeating its last picture, until
+   * debuggerBack, or stops with `reason` after RESUME_WINDOW_MS (at once
+   * when it had not started yet, or is stopping). Tab capture goes on
+   * without it.
    */
   debuggerLost(sessionId, reason) {
     const recording = this.recordings.get(sessionId);
     if (recording?.source !== 'screencast') return Promise.resolve();
-    return this.stop(sessionId, reason);
+    if (!recording.announced || recording.stopping) return this.stop(sessionId, reason);
+    if (!recording.paused) this.pause(recording, reason);
+    return Promise.resolve();
+  }
+
+  /** Pauses a screencast until debuggerBack, or stops it with `reason` after RESUME_WINDOW_MS. */
+  pause(recording, reason) {
+    recording.paused = true;
+    clearTimeout(recording.pollTimer);
+    recording.pollTimer = null;
+    clearAcks(recording);
+    recording.nextScreencast?.resolve();
+    recording.nextScreencast = null;
+    clearTimeout(recording.resumeTimer);
+    recording.resumeTimer = setTimeout(() => this.stop(recording.id, reason), this.timeouts.resume);
+  }
+
+  /**
+   * The recorder has the debugger of a session's tab again: a screencast
+   * paused by debuggerLost starts again on it, and so does the asking for
+   * frames while the tab is hidden. One that cannot start (the debugger was
+   * cut off again meanwhile) pauses again, until the debugger is back once
+   * more or RESUME_WINDOW_MS has passed, and then stops with `reason`.
+   */
+  async debuggerBack(sessionId, reason = 'the screencast could not start again on the debugger') {
+    const recording = this.recordings.get(sessionId);
+    if (!recording?.paused || recording.stopping) return;
+    clearTimeout(recording.resumeTimer);
+    recording.resumeTimer = null;
+    recording.paused = false;
+    // The next screencast frame is sent and acknowledged as a first one.
+    recording.nextAckAt = 0;
+    recording.screencastAnswers = true;
+    try {
+      await chrome.debugger.sendCommand(recording.target, 'Page.startScreencast', SCREENCAST);
+    } catch (error) {
+      // A detach while it started has paused it again already (debuggerLost).
+      if (this.recordings.get(sessionId) === recording && !recording.stopping && !recording.paused) {
+        this.pause(recording, `${reason}: ${messages.errorText(error)}`);
+      }
+      return;
+    }
+    if (this.recordings.get(sessionId) !== recording || recording.stopping || recording.paused) return;
+    this.pollWhileHidden(recording);
   }
 
   /** Drops a session's video without telling the host, which is gone. */
@@ -463,7 +523,7 @@ export class VideoCapture {
    */
   onScreencastFrame(sessionId, params) {
     const recording = this.recordings.get(sessionId);
-    if (!recording || recording.source !== 'screencast' || recording.stopping) return;
+    if (!recording || recording.source !== 'screencast' || recording.stopping || recording.paused) return;
     // A late answer to a capture whose own picture was sent is that moment
     // again, at another size: only acknowledged. It says captures are
     // answered, so the next one waits for its answer.
@@ -490,6 +550,7 @@ export class VideoCapture {
     this.recordings.delete(recording.id);
     clearAcks(recording);
     clearTimeout(recording.pollTimer);
+    clearTimeout(recording.resumeTimer);
     for (const message of recording.early.splice(0)) recording.post(message);
     recording.post(messages.videoEnd(recording.id, t, reason));
     recording.done.resolve();

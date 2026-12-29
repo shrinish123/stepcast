@@ -87,7 +87,7 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
         .with_replay(&recording, first_replay)
         .with_tab_replays(&recording, tab_replays)
         .with_video(&recording, found, video)
-        .with_session(&recording, &session)
+        .with_session(&session)
         .with_size_notice(&session);
 
     remove_stale_partials(session_dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, SystemTime::now());

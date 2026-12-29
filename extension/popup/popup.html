@@ -13,10 +13,11 @@
       <label class="toggle" title="Masks passwords, card numbers, tokens and cookies in the report. Turn off for one recording of a test account, to see every value."><input type="checkbox" id="redact" checked disabled> Hide secrets</label>
       <label class="toggle" title="Tabs this tab opens, such as sign-in and payment popups, join the recording."><input type="checkbox" id="follow" checked disabled> Follow new tabs</label>
     </div>
-    <!-- Both optional: Stop still takes one click. -->
+    <!-- Both optional: Stop still takes one click. No maxlength: a paste is cut by messages.js details(), between words, and redacted by the host before it is cut to size. -->
     <div id="details" hidden>
-      <input id="title" type="text" maxlength="200" placeholder="Title (optional)" aria-label="Title (optional)" autocomplete="off">
-      <textarea id="description" rows="2" maxlength="4000" placeholder="What went wrong? (optional)" aria-label="Description (optional)"></textarea>
+      <input id="title" type="text" placeholder="Title (optional)" aria-label="Title (optional)" autocomplete="off">
+      <textarea id="description" rows="2" placeholder="What went wrong? (optional)" aria-label="Description (optional)"></textarea>
+      <p id="details-cut" aria-live="polite" hidden></p>
     </div>
   </div>
   <button id="start" class="primary">Record this tab</button>

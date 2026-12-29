@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 9;
+export const PROTOCOL = 10;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate', 'switch']);
 
@@ -34,7 +34,7 @@ export const NAVIGATIONS = Object.freeze(['open', 'back', 'forward', 'reload']);
 export const NAVIGATION_SOURCES = Object.freeze(['typed', 'link', 'form', 'bookmark', 'redirect', 'reload', 'back-forward']);
 
 /** The fields of `Element` in src/protocol.rs, all strings. */
-export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'id', 'inputType', 'placeholder']);
+export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'testidAttr', 'id', 'inputType', 'placeholder']);
 
 const text = (value) => (typeof value === 'string' ? value : '');
 
@@ -285,19 +285,54 @@ export function replay(session, { segment, seq, events }) {
   return { type: 'replay', session, segment, seq, events };
 }
 
-/** The most of a stop's title and description sent: MAX_DETAILS_* in src/host/store.rs, which keeps no more. */
-export const MAX_DETAILS_TITLE = 200;
-export const MAX_DETAILS_DESCRIPTION = 4000;
+/**
+ * The most of a stop's title and description sent: MAX_DETAILS_*_SENT in
+ * src/host/store.rs, twice what it keeps, as it redacts before it cuts (a
+ * token that runs past the cut is masked whole, never saved in part).
+ */
+export const MAX_DETAILS_TITLE = 400;
+export const MAX_DETAILS_DESCRIPTION = 8000;
 
 /**
  * What the person or the agent said the recording shows, at its stop: the
  * title is one line. Null when both are empty, as nothing is then sent.
  */
+/**
+ * What details() takes for a space: JavaScript's \s and U+0085 (NEXT LINE),
+ * the same set as is_space in src/host/store.rs (Rust's whitespace and
+ * U+FEFF), so both cut and join in the same places.
+ */
+const SPACE = /[\s\u0085]/;
+const SPACES = /[\s\u0085]+/g;
+const trimSpaces = (value) => value.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
+
 export function details(session, t, { title, description } = {}) {
-  // Cut by code points, as the host counts, so no emoji is cut in half.
-  const cut = (value, max) => Array.from(value).slice(0, max).join('');
-  const line = cut(text(title).replace(/\s+/g, ' ').trim(), MAX_DETAILS_TITLE);
-  const body = cut(text(description).trim(), MAX_DETAILS_DESCRIPTION);
+  // Cut by code points, as the host counts, so no emoji is cut in half, and
+  // between words, as cut_between_words in src/host/store.rs does: a token
+  // cut in half is not redacted as a shorter one no rule recognises.
+  const cut = (value, max) => {
+    const points = Array.from(value);
+    if (points.length <= max) return value;
+    const space = (c) => SPACE.test(c);
+    const token = (c) => /^[A-Za-z0-9_.~+%-]$/.test(c);
+    const back = (test) => {
+      let n = 0;
+      while (n < max && test(points[max - 1 - n])) n += 1;
+      return n;
+    };
+    let end = max;
+    if (!space(points[max])) {
+      const word = back((c) => !space(c));
+      const runBack = back(token);
+      let runOn = 0;
+      while (max + runOn < points.length && token(points[max + runOn])) runOn += 1;
+      if (word <= 100) end = max - word;
+      else if (runBack > 0 && runOn > 0 && runBack + runOn > 16 && runBack <= 100) end = max - runBack;
+    }
+    return trimSpaces(points.slice(0, end).join(''));
+  };
+  const line = cut(trimSpaces(text(title).replace(SPACES, ' ')), MAX_DETAILS_TITLE);
+  const body = cut(trimSpaces(text(description)), MAX_DETAILS_DESCRIPTION);
   if (!line && !body) return null;
   const message = { type: 'details', session, t: time(t) };
   if (line) message.title = line;
@@ -380,6 +415,25 @@ export function videoChunk(session, t, seq, data) {
   return { type: 'video-chunk', session, t: time(t), seq: piece, data: text(data) };
 }
 
+/**
+ * The most field values one classify asks about, and the longest sent:
+ * MAX_CLASSIFY_* in src/protocol.rs. A field past them stays covered.
+ */
+export const MAX_CLASSIFY_VALUES = 200;
+export const MAX_CLASSIFY_CHARS = 20000;
+
+/**
+ * Asks the host which of `values`, what ordinary fields hold just before a
+ * screenshot, it would mask in a step (src/field-mask.js covers those).
+ * Null when there are too many values, or one is too long or not text:
+ * the screenshot then covers every field without asking.
+ */
+export function classify(session, request, values) {
+  if (!isRequestId(request) || !Array.isArray(values) || values.length > MAX_CLASSIFY_VALUES) return null;
+  if (!values.every((value) => typeof value === 'string' && value.length <= MAX_CLASSIFY_CHARS)) return null;
+  return { type: 'classify', session, request, values };
+}
+
 export function videoEnd(session, t, reason) {
   return { type: 'video-end', session, t: time(t), reason: text(reason) };
 }
@@ -392,7 +446,8 @@ export function videoEnd(session, t, reason) {
  *   | {type: 'stop', title: string, description: string}
  *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
  *   | {type: 'report-failed', session: string, reason: string}
- *   | {type: 'video-stop', session: string, reason: string}}
+ *   | {type: 'video-stop', session: string, reason: string}
+ *   | {type: 'classified', request: number, masked: boolean[]}}
  */
 export function parseHostMessage(message) {
   if (!message || typeof message !== 'object') return null;
@@ -431,6 +486,9 @@ export function parseHostMessage(message) {
     case 'video-stop':
       if (typeof message.session !== 'string' || typeof message.reason !== 'string') return null;
       return { type: 'video-stop', session: message.session, reason: message.reason };
+    case 'classified':
+      if (!isRequestId(message.request) || !Array.isArray(message.masked) || !message.masked.every((m) => typeof m === 'boolean')) return null;
+      return { type: 'classified', request: message.request, masked: message.masked };
     default:
       return null;
   }

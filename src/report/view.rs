@@ -18,8 +18,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// Characters of the page title and address shown at the top.
-const MAX_TITLE: usize = 120;
+/// Characters of the title shown at the top: as many as the popup and
+/// `stepcast stop --title` take.
+const MAX_TITLE: usize = 200;
 const MAX_HEADER_URL: usize = 300;
 const MAX_TIMELINE_TEXT: usize = 300;
 /// Characters of a typed value or a page name in a step description.
@@ -206,7 +207,7 @@ pub struct ReportPage<'a> {
     /// Requests and console messages listed.
     pub request_count: usize,
     pub console_count: usize,
-    rec: std::marker::PhantomData<&'a Recording>,
+    rec: &'a Recording,
     /// When recording started, in whole milliseconds since the Unix epoch:
     /// the replay's events are timed that way, the rows from the start.
     pub start_ms: i64,
@@ -230,8 +231,11 @@ pub struct ReportPage<'a> {
     pub stage_ratio: Option<String>,
     /// Recorded with redaction off: the footer says nothing was redacted.
     pub unredacted: bool,
-    /// The markdown "Copy for agent" copies; see [`super::brief`].
-    pub brief: String,
+    /// The session's id, once [`Self::with_session`] names it.
+    session: Option<String>,
+    /// The markdown "Copy for agent" copies, written once, when first asked
+    /// for; see [`Self::brief`].
+    brief: std::cell::OnceCell<String>,
     /// For a session that followed tabs, `{tabs, spans}` for
     /// templates/tabs.js as JSON safe in a `<script>` (see [`tabs_data`]);
     /// `None` for a session of one tab, whose report is as before.
@@ -269,7 +273,7 @@ pub struct TimelineRow {
     pub typed: Option<String>,
     pub title_after: String,
     /// The element as a short selector, after the title: `button#go`,
-    /// `[data-testid=pay]`; empty when the element has neither.
+    /// `[data-testid="pay"]`; empty when the element has neither.
     pub selector: String,
     /// Its tab, for the tab filter, in a session that followed tabs.
     pub tab: Option<u32>,
@@ -337,7 +341,7 @@ impl<'a> ReportPage<'a> {
             console_problems: rec.console.iter().filter(|m| m.is_problem()).count(),
             request_count: rec.requests.len(),
             console_count: rec.console.len(),
-            rec: std::marker::PhantomData,
+            rec,
             unredacted: rec.unredacted,
             start_ms: rec.started_at.round() as i64,
             end_ms: rec.ended_at.max(rec.started_at).round() as i64,
@@ -351,7 +355,8 @@ impl<'a> ReportPage<'a> {
             video: None,
             info: tab_info(rec, super::info::groups(rec)),
             stage_ratio: stage_ratio(&rec.environment),
-            brief: super::brief::brief(rec, None),
+            session: None,
+            brief: std::cell::OnceCell::new(),
             tabs_data: rec.has_tabs().then(|| tabs_data(rec)),
             tab_replays: Vec::new(),
         }
@@ -359,8 +364,9 @@ impl<'a> ReportPage<'a> {
 
     /// Names the session the report is of, `session` as `stepcast mcp`
     /// knows it: the brief and the Info pane say how an agent reads it.
-    pub fn with_session(mut self, rec: &Recording, session: &str) -> Self {
-        self.brief = super::brief::brief(rec, Some(session));
+    pub fn with_session(mut self, session: &str) -> Self {
+        self.session = Some(session.to_string());
+        self.brief = std::cell::OnceCell::new();
         let at = self
             .info
             .iter()
@@ -525,7 +531,7 @@ impl<'a> ReportPage<'a> {
         let shots: u64 = self.shots.iter().map(|frame| base64(frame.image.size())).sum();
         let mut data = self.network.len() + self.console.len() + FONT_FACES.len();
         data += SCRIPT.len() + THEME_SCRIPT.len() + PANELS_SCRIPT.len() + PANELS_STYLE.len();
-        data += AGENT_SCRIPT.len() + self.brief.len();
+        data += AGENT_SCRIPT.len() + self.brief().len();
         if let Some(replay) = &self.replay {
             data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
         }
@@ -633,10 +639,16 @@ impl ReportPage<'_> {
         TABS_SCRIPT
     }
 
+    /// The markdown "Copy for agent" copies; see [`super::brief`].
+    pub fn brief(&self) -> &str {
+        self.brief
+            .get_or_init(|| super::brief::brief(self.rec, self.session.as_deref()))
+    }
+
     /// The brief as a JSON string, safe inside a `<script>` element: no
     /// `<`, `>` or `&` in it can end the element or start a comment.
     fn brief_json(&self) -> String {
-        serde_json::to_string(&self.brief)
+        serde_json::to_string(self.brief())
             .unwrap_or_default()
             .replace('<', "\\u003c")
             .replace('>', "\\u003e")
@@ -1706,23 +1718,79 @@ fn shown_value<'v>(
 const MAX_SELECTOR: usize = 60;
 
 /// The element a step acted on as a short selector, the way a developer
-/// finds it in the page's code: `[data-testid=pay]` when the page gave it a
-/// test id, `button#go` when it has an id, and nothing otherwise, since the
-/// title already names its role.
+/// finds it in the page's code: `[data-testid="pay"]` (or `[data-test=…]`,
+/// the attribute the page used) when the page gave it a test id,
+/// `button#go` when it has an id, and nothing otherwise, since the title
+/// already names its role. Values are quoted and escaped as CSS, so the
+/// selector is valid; a value longer than [`MAX_SELECTOR`] is matched by its
+/// start (`^=`). A value redaction touched gives no selector: it would
+/// match nothing.
 pub(super) fn element_selector(element: &Element) -> String {
-    let clean = |text: &str| {
-        truncate(
-            &text.split_whitespace().collect::<Vec<_>>().join(" "),
-            MAX_SELECTOR,
-        )
-    };
-    if !element.testid.trim().is_empty() {
-        format!("[data-testid={}]", clean(&element.testid))
-    } else if !element.id.trim().is_empty() {
-        format!("{}#{}", element.tag.to_ascii_lowercase(), clean(&element.id))
+    let usable = |text: &str| !text.trim().is_empty() && !text.contains(crate::redact::MASK);
+    let tag = element.tag.to_ascii_lowercase();
+    if usable(&element.testid) {
+        let name = if element.testid_attr == "data-test" {
+            "data-test"
+        } else {
+            "data-testid"
+        };
+        css_attribute(name, &element.testid)
+    } else if usable(&element.id) {
+        if element.id.chars().count() > MAX_SELECTOR {
+            format!("{}{}", css_ident(&tag), css_attribute("id", &element.id))
+        } else {
+            format!("{}#{}", css_ident(&tag), css_ident(&element.id))
+        }
     } else {
         String::new()
     }
+}
+
+/// `[name="value"]`, the value quoted as a CSS string; past
+/// [`MAX_SELECTOR`] characters, `[name^="start"]`.
+pub fn css_attribute(name: &str, value: &str) -> String {
+    use std::fmt::Write as _;
+    let start: String = value.chars().take(MAX_SELECTOR).collect();
+    let op = if start.len() < value.len() { "^=" } else { "=" };
+    let mut out = format!("[{name}{op}\"");
+    for c in start.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\0' => out.push('\u{FFFD}'),
+            c if c.is_control() => {
+                let _ = write!(out, "\\{:x} ", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str("\"]");
+    out
+}
+
+/// `text` as a CSS identifier, escaped as `CSS.escape()` does: `a:b` is
+/// `a\:b`, `1x` is `\31 x`.
+pub fn css_ident(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '\0' => out.push('\u{FFFD}'),
+            c if c.is_control() || (c.is_ascii_digit() && (i == 0 || (i == 1 && chars[0] == '-'))) => {
+                let _ = write!(out, "\\{:x} ", c as u32);
+            }
+            '-' if i == 0 && chars.len() == 1 => out.push_str("\\-"),
+            c if !c.is_ascii() || c.is_ascii_alphanumeric() || c == '-' || c == '_' => out.push(c),
+            c => {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// A password's value shows only in a session recorded with redaction off
@@ -3162,7 +3230,7 @@ mod tests {
                     "in textbox “Search products”",
                     "input#q"
                 ),
-                ("Clicked button “Pay”", None, "", "[data-testid=pay]"),
+                ("Clicked button “Pay”", None, "", "[data-testid=\"pay\"]"),
                 // A password, and a value redaction masked, stay in the sentence.
                 ("Entered a password in textbox “Password”", None, "", ""),
                 ("Entered “4111 [redacted]” in textbox “Card”", None, "", ""),
@@ -3177,7 +3245,11 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(html.contains(r#"Clicked button “Pay” <code class="selector">[data-testid=pay]</code>"#));
+        assert!(
+            html.contains(
+                r#"Clicked button “Pay” <code class="selector">[data-testid=&#34;pay&#34;]</code>"#
+            )
+        );
         assert!(!html.contains("hunter2"));
     }
 
@@ -3219,22 +3291,64 @@ mod tests {
         assert_eq!(element_selector(&with("BUTTON", "go", "")), "button#go");
         assert_eq!(
             element_selector(&with("button", "go", "pay")),
-            "[data-testid=pay]"
+            r#"[data-testid="pay"]"#
         );
         assert_eq!(element_selector(&with("div", "", "")), "");
-        assert_eq!(element_selector(&with("", "a\nb", "")), "#a b");
-        assert_eq!(element_selector(&with("a", "x\n y", "")), "a#x y");
+        assert_eq!(element_selector(&with("", "a\nb", "")), r"#a\a b");
+        assert_eq!(element_selector(&with("a", "x y", "")), r"a#x\ y");
         let long = "x".repeat(100);
         assert_eq!(
-            element_selector(&with("a", &long, "")).chars().count(),
-            2 + MAX_SELECTOR + 1
+            element_selector(&with("a", &long, "")),
+            format!(r#"a[id^="{}"]"#, "x".repeat(MAX_SELECTOR))
         );
+    }
+
+    #[test]
+    fn selectors_are_valid_css_for_any_value() {
+        let with = |tag: &str, id: &str, testid: &str, attr: &str| Element {
+            tag: tag.into(),
+            id: id.into(),
+            testid: testid.into(),
+            testid_attr: attr.into(),
+            ..Element::default()
+        };
+        // The attribute the page used.
+        assert_eq!(
+            element_selector(&with("button", "", "pay", "data-test")),
+            r#"[data-test="pay"]"#
+        );
+        assert_eq!(
+            element_selector(&with("button", "", "pay", "data-testid")),
+            r#"[data-testid="pay"]"#
+        );
+        // Spaces, a leading digit, ] and quotes are quoted and escaped.
+        assert_eq!(
+            element_selector(&with("button", "", "pay now", "")),
+            r#"[data-testid="pay now"]"#
+        );
+        assert_eq!(
+            element_selector(&with("button", "", r#"1]"x\"#, "")),
+            r#"[data-testid="1]\"x\\"]"#
+        );
+        // Ids are escaped as CSS.escape() does.
+        assert_eq!(element_selector(&with("div", "a:b.c", "", "")), r"div#a\:b\.c");
+        assert_eq!(element_selector(&with("div", "1x", "", "")), r"div#\31 x");
+        assert_eq!(element_selector(&with("div", "-1x", "", "")), r"div#-\31 x");
+        assert_eq!(element_selector(&with("div", "-", "", "")), r"div#\-");
+        assert_eq!(element_selector(&with("div", "café", "", "")), "div#café");
+        // A value redaction touched matches nothing: no selector, or the id instead.
+        assert_eq!(element_selector(&with("input", "", "[redacted]", "")), "");
+        assert_eq!(
+            element_selector(&with("input", "email", "user-[redacted]", "")),
+            "input#email"
+        );
+        assert_eq!(element_selector(&with("input", "[redacted]", "", "")), "");
     }
 
     #[test]
     fn a_report_of_a_session_says_how_an_agent_reads_it() {
         let rec = Recording::from_records(&[session_start(), end("stopped")], None);
-        let page = ReportPage::new(&rec, &|_| None).with_session(&rec, "2026-12-27T20-41-10-193-t1");
+        let page = ReportPage::new(&rec, &|_| None).with_session("2026-12-27T20-41-10-193-t1");
         let titles: Vec<_> = page.info.iter().map(|g| g.title).collect();
         assert_eq!(titles, ["Environment", "Page", "Recording", "Agent", "Redaction"]);
         let agent = &page.info[3];
@@ -3242,9 +3356,9 @@ mod tests {
         assert_eq!(agent.rows[1].value, "claude mcp add stepcast -- stepcast mcp");
         assert!(agent.rows.iter().all(|row| row.code));
         assert!(
-            page.brief.contains("session id `2026-12-27T20-41-10-193-t1`"),
+            page.brief().contains("session id `2026-12-27T20-41-10-193-t1`"),
             "{}",
-            page.brief
+            page.brief()
         );
         let html = page.render().unwrap();
         assert!(html.contains("<dd><code>claude mcp add stepcast -- stepcast mcp</code>"));
@@ -3267,8 +3381,12 @@ mod tests {
         let (json, _) = rest.split_once("</script>").unwrap();
         assert!(!json.contains(['<', '>', '&']), "{json}");
         let back: String = serde_json::from_str(json).unwrap();
-        assert_eq!(back, page.brief);
-        assert!(back.contains("</script><script>alert(1)</script><!-- & -->"));
+        assert_eq!(back, page.brief());
+        // Shown as typed, not as HTML, wherever the brief is pasted.
+        assert!(
+            back.contains(r"\</script>\<script>alert(1)\</script>\<!-- & -->"),
+            "{back}"
+        );
     }
 
     #[test]

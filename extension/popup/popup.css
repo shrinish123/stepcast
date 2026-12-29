@@ -28,4 +28,6 @@ button[hidden] { display: none; }
 .above > * { grid-area: 1 / 1; }
 #details[hidden] { display: none; }
 #details input, #details textarea { box-sizing: border-box; display: block; width: 100%; margin: 0 0 8px; padding: 6px 8px; font: inherit; font-size: 13px; line-height: 18px; color: var(--color-on-surface); background: transparent; border: 1px solid var(--color-on-surface-variant); border-radius: var(--radius-md); resize: vertical; }
+#details-cut { margin: -4px 0 8px; font-size: 12px; color: var(--color-on-surface-variant); }
+#details-cut[hidden] { display: none; }
 #details input:focus, #details textarea:focus { outline: 2px solid var(--color-primary); outline-offset: -1px; border-color: transparent; }

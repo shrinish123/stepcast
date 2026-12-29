@@ -2,6 +2,7 @@
 //! control socket.
 
 use crate::host::control;
+use crate::host::store::{MAX_DETAILS_DESCRIPTION_SENT, MAX_DETAILS_TITLE_SENT, cut_between_words};
 use crate::protocol::{ControlRequest, ControlResponse, FailedSession};
 use crate::report::REPORT_FILE;
 use anyhow::{Result, anyhow, bail};
@@ -56,12 +57,23 @@ pub fn mark(socket: &Path, words: &[String]) -> Result<()> {
 /// `title` and `description`, either of which may be empty, are saved in
 /// every session it stops, for its report.
 pub fn stop(socket: &Path, title: &str, description: &str) -> Result<Stopped> {
+    // Cut to what the host takes in, which it redacts before it cuts them to
+    // what it keeps: a long description still fits the request and stops.
     let request = ControlRequest::Stop {
-        title: title.trim().to_string(),
-        description: description.trim().to_string(),
+        title: cut_between_words(title, MAX_DETAILS_TITLE_SENT),
+        description: cut_between_words(description, MAX_DETAILS_DESCRIPTION_SENT),
     };
-    expect_stopped(control::request(socket, &request)?)
+    let given = matches!(&request, ControlRequest::Stop { title, description } if !title.is_empty() || !description.is_empty());
+    let reply = control::request(socket, &request)?;
+    let passed_on = matches!(reply, ControlResponse::Stopped { details: true, .. });
+    let mut stopped = expect_stopped(reply)?;
+    stopped.details_dropped = given && !passed_on;
+    Ok(stopped)
 }
+
+/// What `stepcast stop` and the MCP stop tool say when [`Stopped::details_dropped`].
+pub const DETAILS_DROPPED: &str = "the running host is older than this stepcast and did not save the title or \
+     description; quit and reopen Chrome to start the new host";
 
 /// What `stop` saved: report paths, oldest first, and the sessions that
 /// have no report, each with its folder and the reason. A session folder in
@@ -72,6 +84,9 @@ pub fn stop(socket: &Path, title: &str, description: &str) -> Result<Stopped> {
 pub struct Stopped {
     pub reports: Vec<String>,
     pub failed: Vec<FailedSession>,
+    /// A title or description was given, but the host did not say it passed
+    /// them on: a host older than this CLI, which drops them.
+    pub details_dropped: bool,
 }
 
 impl Stopped {
@@ -111,10 +126,16 @@ fn expect_ok(response: ControlResponse) -> Result<()> {
 
 fn expect_stopped(response: ControlResponse) -> Result<Stopped> {
     match response {
-        ControlResponse::Stopped { reports, mut failed } => {
+        ControlResponse::Stopped {
+            reports, mut failed, ..
+        } => {
             let (reports, folders): (Vec<_>, Vec<_>) = reports.into_iter().partition(|p| is_report(p));
             failed.extend(folders.iter().map(|dir| saved_without_report(dir)));
-            Ok(Stopped { reports, failed })
+            Ok(Stopped {
+                reports,
+                failed,
+                details_dropped: false,
+            })
         }
         other => Err(unexpected(other)),
     }
@@ -179,6 +200,7 @@ mod tests {
     /// A `stopped` reply with these reports and no failed session.
     fn stopped_reply(reports: &[&str]) -> ControlResponse {
         ControlResponse::Stopped {
+            details: false,
             reports: reports.iter().map(|&r| r.to_owned()).collect(),
             failed: Vec::new(),
         }
@@ -200,6 +222,7 @@ mod tests {
              rebuild it with `stepcast report b`",
         );
         let reply = ControlResponse::Stopped {
+            details: false,
             reports: vec!["/s/a/report.html".into()],
             failed: vec![b.clone()],
         };
@@ -215,6 +238,7 @@ mod tests {
         let stopped = Stopped {
             reports: Vec::new(),
             failed: vec![failed("b", "")],
+            details_dropped: false,
         };
         assert_eq!(
             stopped.failure_lines(),
@@ -383,6 +407,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_description_is_cut_to_fit_the_request_and_still_stops() {
+        let (_tmp, socket, host) = fake_host(stopped_reply(&["/s/a/report.html"]));
+        // 70 KiB: over the host's request limit as it was given.
+        let long = "éé ".repeat(12 * 1024);
+        stop(&socket, &"ab ".repeat(400), &long).unwrap();
+        let ControlRequest::Stop { title, description } = sent(host) else {
+            panic!("not a stop");
+        };
+        // Cut between words, at most the size the host takes in.
+        assert_eq!(title, "ab ".repeat(133).trim_end());
+        assert_eq!(description, "éé ".repeat(2667).trim_end());
+        assert!(description.chars().count() <= MAX_DETAILS_DESCRIPTION_SENT);
+    }
+
+    #[test]
+    fn a_host_that_does_not_say_it_passed_the_title_on_is_said_to_have_dropped_it() {
+        // A host older than the field: its reply has no `details`.
+        let (_tmp, socket, _host) = fake_host(stopped_reply(&["/s/a/report.html"]));
+        assert!(stop(&socket, "Board is empty", "").unwrap().details_dropped);
+        // Nothing given: nothing dropped.
+        let (_tmp, socket, _host) = fake_host(stopped_reply(&["/s/a/report.html"]));
+        assert!(!stop(&socket, "", "").unwrap().details_dropped);
+        // A host that passed them on says so.
+        let reply = ControlResponse::Stopped {
+            details: true,
+            reports: vec!["/s/a/report.html".into()],
+            failed: Vec::new(),
+        };
+        let (_tmp, socket, _host) = fake_host(reply);
+        assert!(!stop(&socket, "Board is empty", "").unwrap().details_dropped);
+    }
+
+    #[test]
     fn stop_returns_every_tab_report_newest_last() {
         let (_tmp, socket, _host) = fake_host(stopped_reply(&["/s/a/report.html", "/s/b/report.html"]));
         assert_eq!(
@@ -411,6 +468,7 @@ mod tests {
              (the browser closed the connection); build it with `stepcast report a`",
         );
         let reply = ControlResponse::Stopped {
+            details: false,
             reports: Vec::new(),
             failed: vec![a.clone()],
         };

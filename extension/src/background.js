@@ -144,6 +144,9 @@ export async function onHostMessage(raw) {
       case 'video-stop':
         await recorder.stopVideo(message.session, message.reason);
         break;
+      case 'classified':
+        recorder.onClassified(message);
+        break;
       case 'report':
         await chrome.storage.local.remove('reportFailed');
         await chrome.storage.local.set({ lastReport: message.path });
@@ -213,6 +216,8 @@ export async function onPopupMessage(message) {
         // The host may still answer its hello: Start waits until it does.
         waiting: host.waiting ? HOST_NOT_ANSWERED : null,
         recording: recorder.recording,
+        // Which recording it is: the popup keeps a title typed for it to it.
+        recordings: [...recorder.sessions.values()].map((session) => session.id).sort(),
         tabs: await recordedTabs(),
         notice: recorder.notice,
         lastReport,

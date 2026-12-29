@@ -48,11 +48,21 @@ pub type RequestId = u64;
 /// `redact` to `start` and `session-start`, for a recording made with
 /// redaction off; 8 added `source` to page-change steps (how the tab got to
 /// the page, from `chrome.webNavigation`), the `details` message and the
-/// `title` and `description` of `stop`; 9 added following the tabs a
-/// recorded tab opens: `follow` in `start`, the `tab-open` and `tab-close`
-/// messages, the messages of a followed tab sent under its scoped session
-/// name (see [`scoped_session`]), `switch` steps, and `tab-skipped`.
-pub const PROTOCOL: u32 = 9;
+/// `title` and `description` of `stop`; 9 added `testidAttr` to a step's
+/// element, the attribute its test id came from (`data-testid` or
+/// `data-test`), and the `classify` request with its `classified` answer,
+/// which say which field values a screenshot covers; 10 added following the
+/// tabs a recorded tab opens: `follow` in `start`, the `tab-open`,
+/// `tab-close` and `tab-skipped` messages, the messages of a followed tab
+/// sent under its scoped session name (see [`scoped_session`]), and
+/// `switch` steps.
+pub const PROTOCOL: u32 = 10;
+
+/// The most values a [`FromExtension::Classify`] is answered for, and the
+/// longest value, in characters, read: past them a value is masked. The
+/// extension sends no more (extension/src/field-mask.js).
+pub const MAX_CLASSIFY_VALUES: usize = 200;
+pub const MAX_CLASSIFY_CHARS: usize = 20_000;
 
 /// The tab a recording started in. The tabs it follows are numbered from 2,
 /// in the order they joined.
@@ -222,6 +232,16 @@ pub enum FromExtension {
         session: String,
         t: Millis,
         text: String,
+    },
+    /// Asks which of `values`, what the ordinary fields of `session`'s tab
+    /// hold just before a screenshot, the host would mask, as it masks a
+    /// step's value: the extension covers those fields in the screenshot,
+    /// so a screenshot hides what the steps hide. Answered by a
+    /// [`ToExtension::Classified`] with the same `request`; nothing is saved.
+    Classify {
+        session: String,
+        request: u64,
+        values: Vec<String>,
     },
     /// What the person (the popup's Stop) or the agent (`stop` with a
     /// title or a description) said the recording shows, sent just before
@@ -673,6 +693,14 @@ pub enum ToExtension {
     Mark {
         text: String,
     },
+    /// The answer to a [`FromExtension::Classify`]: for each of its values,
+    /// in order, whether the host would mask it. A session the host does not
+    /// record, or a value past [`MAX_CLASSIFY_VALUES`] or longer than
+    /// [`MAX_CLASSIFY_CHARS`], is masked.
+    Classified {
+        request: u64,
+        masked: Vec<bool>,
+    },
     /// Stop the video of `session`: the host saves no more of it, because
     /// it reached its size limit or a piece of it was lost. `reason` says
     /// which, for people.
@@ -803,6 +831,11 @@ pub struct Element {
     pub name: String,
     #[serde(deserialize_with = "null_as_default")]
     pub testid: String,
+    /// The attribute [`Self::testid`] came from, `data-testid` or
+    /// `data-test`; empty (read as `data-testid`) from an extension older
+    /// than protocol 9.
+    #[serde(deserialize_with = "null_as_default")]
+    pub testid_attr: String,
     #[serde(deserialize_with = "null_as_default")]
     pub id: String,
     #[serde(deserialize_with = "null_as_default")]
@@ -1021,6 +1054,11 @@ pub enum ControlResponse {
         /// ended. Empty when every session has its report.
         #[serde(default)]
         failed: Vec<FailedSession>,
+        /// `true` when the stop's title or description was passed on to the
+        /// extension; left out otherwise. A host from before the field never
+        /// says it, so a CLI that gave one learns that it was dropped.
+        #[serde(default, skip_serializing_if = "is_false")]
+        details: bool,
     },
     /// The request failed: nothing is being recorded, the extension did not
     /// answer in time, or it disconnected.
@@ -1264,6 +1302,7 @@ mod tests {
     #[test]
     fn a_stop_reply_lists_reports_and_failed_sessions() {
         let one = ControlResponse::Stopped {
+            details: false,
             reports: vec!["/r/a/report.html".into()],
             failed: Vec::new(),
         };
@@ -1282,6 +1321,7 @@ mod tests {
         assert_eq!(
             failed,
             ControlResponse::Stopped {
+                details: false,
                 reports: Vec::new(),
                 failed: vec![FailedSession {
                     session: "b".into(),
