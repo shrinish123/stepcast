@@ -1671,8 +1671,9 @@ test('attaches while the banner is still up do not count, so an overlay that com
   await recorder.start(tab());
   for (let i = 1; i <= 6; i += 1) {
     cutOff();
-    await until(() => modes(host).length === 2 * i - 1);
-    await until(() => recorder.isDebuggerFree(7) === false);
+    // Back so soon that the cut-off and the return may both be in already.
+    await until(() => modes(host).length >= 2 * i - 1);
+    await until(() => recorder.isDebuggerFree(7) === false && modes(host).length === 2 * i);
   }
   assert.equal(modes(host).length, 12);
   assert.equal(recorder.sessions.get(7).reattaches, 0);
