@@ -229,6 +229,8 @@ fn network_row(rec: &Recording, index: usize, r: &Request, start: Millis) -> Val
         _ if r.canceled => "canceled",
         (Some(_), _) => "failed",
         (None, Some(_)) => "ok",
+        // A socket open at the stop, its answer unknown (open before the recording).
+        (None, None) if r.is_open_socket() => "open",
         (None, None) => "pending",
     };
     json!({

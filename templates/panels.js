@@ -1215,7 +1215,7 @@
     };
     const buildRow = (r) => {
       const { row, entry } = r;
-      const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)'
+      const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)' : row.state === 'open' ? '(open)'
         : row.state === 'failed' ? (row.failure ?? 'failed') : `${r.status}`;
       const sizeText = row.from ? `(${row.from})` : bytes(r.size) || (row.df ? '' : '—');
       const sizeTitle = row.from ? `Served from ${row.from}` : [r.size !== null ? `${bytes(r.size)} transferred` : '', r.resource ? `${bytes(r.resource)} body` : ''].filter(Boolean).join(', ');
@@ -1538,7 +1538,8 @@
           }
         }
         const statusLine = row.state === 'failed' ? `${row.failure ?? 'failed'}` : row.state === 'canceled' ? `canceled${row.failure ? ` (${row.failure})` : ''}`
-          : row.state === 'pending' ? 'pending: no response while recording' : `${r.status} ${entry.response.statusText ?? ''}`.trim();
+          : row.state === 'pending' ? 'pending: no response while recording' : row.state === 'open' ? 'open: the socket was open before the recording began'
+            : `${r.status} ${entry.response.statusText ?? ''}`.trim();
         out.push(section('General', general([
           ['Request URL', entry.request.url + (row.urlCut ? ' … (cut short)' : '')],
           ['Request method', entry.request.method],
@@ -1665,6 +1666,8 @@
         for (const n of space.querySelectorAll('[aria-selected="true"]')) n.setAttribute('aria-selected', 'false');
         space.children[i - Math.max(0, Math.floor(list.scrollTop / WS_ROW) - 10)]?.setAttribute('aria-selected', 'true');
         detail.replaceChildren(...messageDetail(view[i]));
+        // The chosen message in sight, below the list (the bar above stays).
+        detail.scrollIntoView({ block: 'nearest' });
       };
       const draw = () => {
         const was = view[chosen];
