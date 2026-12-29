@@ -1946,6 +1946,9 @@ test('a field whose hints hold key, keys, seed or wallet is secret, as SSH, depl
     const page = loadPage();
     page.fire('change', new FakeElement('input', { attrs, props: { value: 'abc' } }));
     assert.equal(page.sent[0].value, '[redacted]', JSON.stringify(attrs));
+  }
+});
+
 test('a step names the test id attribute the page used, data-testid or data-test', () => {
   const page = loadPage();
   page.fire('click', new FakeElement('button', { text: 'Pay', attrs: { 'data-test': 'pay-now' } }));
