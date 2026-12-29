@@ -149,6 +149,8 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     context: null,
     /** The page's address. */
     location: { href: 'https://app.test/page' },
+    /** When an array, timers are kept in it for the test to run, not set. */
+    held: null,
     /** The delays of the timers set, with the posts listener. */
     waits: [],
     /** What Date.now() says in the page, when set. */
@@ -198,6 +200,7 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     // With the posts listener, its second before reading a message passes at once.
     setTimeout: (fn, ms) => {
       if (posts) page.waits.push(ms);
+      if (page.held) return page.held.push(fn);
       return setTimeout(fn, posts && ms > 500 && ms <= 1000 ? 1 : ms).unref();
     },
     clearTimeout,
@@ -1974,6 +1977,20 @@ test('back from the back/forward cache, what the page posts is heard if its tab 
   post(page, { stepcast: 'event', name: 'restored' });
   await read();
   assert.deepEqual(customSent(page), [['event', 'restored', null]]);
+});
+
+test('every post is read when timers fire out of order, a later one first', () => {
+  const page = loadPage({ posts: true });
+  page.held = [];
+  for (const name of ['1', '2', '3', '4']) post(page, { stepcast: 'event', name });
+  const [first, second, third, fourth] = page.held;
+  // The second's timer before the first's, as two a millisecond apart can.
+  second();
+  assert.deepEqual(customSent(page).map(([, name]) => name), ['1', '2']);
+  first();
+  third();
+  fourth();
+  assert.deepEqual(customSent(page).map(([, name]) => name), ['1', '2', '3', '4']);
 });
 
 test('what was posted just before the page is left is sent', () => {

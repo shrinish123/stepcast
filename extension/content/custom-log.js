@@ -114,11 +114,17 @@
     });
   }
 
-  /** Reads `entry` when its second is up, unless it was read before. Entries come due in the order heard. */
+  /**
+   * When `entry`'s second is up, reads it and all heard before it that still
+   * wait. Timers set a millisecond apart can fire out of order, so none of
+   * them waits for its entry's turn.
+   */
   function readLater(entry) {
     const wait = Math.min(READ_AFTER_MS, Math.max(0, entry[1] + READ_AFTER_MS - Date.now()));
     setTimeout(() => {
-      if (state === 'on' && heard[0] === entry) read(...heard.shift());
+      if (state !== 'on') return;
+      // Gone already when a later timer read it.
+      for (const due of heard.splice(0, heard.indexOf(entry) + 1)) read(...due);
     }, wait);
   }
 

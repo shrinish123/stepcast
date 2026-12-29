@@ -141,6 +141,23 @@ try {
   check('listeners and tasks run in the same order', on.order === off.order, [off.order, on.order]);
   check('posting takes as long', on.postMs <= off.postMs * 1.5 + 5, [off.postMs, on.postMs]);
 
+  // Posts are read by their own second, not left for the page's end: watched
+  // in the service worker while the recording runs.
+  const { targetInfos } = await cdp.send('Target.getTargets');
+  const found = targetInfos.find((t) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${EXTENSION_ID}/`));
+  const worker = await cdp.attach(found.targetId);
+  await worker.evaluate(`globalThis.lags = []; chrome.runtime.onMessage.addListener((m) => { if (m.stepcast === 'custom' && m.text === 'burst') lags.push(Date.now() - m.t); })`);
+  let burst;
+  await record('/probe', async () => {
+    for (let round = 0; round < 3; round += 1) {
+      await probe.evaluate(`for (let i = 0; i < 100; i += 1) postMessage({ stepcast: 'log', message: 'burst' }, '*')`);
+      await sleep(2000);
+    }
+    burst = await worker.evaluate('({ read: lags.length, slowest: Math.max(0, ...lags) })');
+  });
+  console.log('bursts', burst);
+  check('every post of a burst is read within about a second', burst.read === 300 && burst.slowest < 1500, burst);
+
   const other = await open('/other');
   const page = await open('/first');
   const seen = await record('/first', async () => {

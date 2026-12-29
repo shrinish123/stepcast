@@ -1670,12 +1670,6 @@ impl RecordingBuilder {
             ..Extra::default()
         };
         self.console(at, ConsoleLevel::Log, ConsoleSource::Custom, message, extra);
-        // Not inside the group open now: it may not have been when this was posted.
-        if let Some(last) = self.recording.console.last_mut()
-            && last.source == ConsoleSource::Custom
-        {
-            last.depth = 0;
-        }
     }
 
     fn console(
@@ -1856,7 +1850,9 @@ pub const MAX_VIA: usize = 10;
 /// Puts the page's own entries among the console messages where they were
 /// posted: they are read about a second later (extension/content/custom-log.js),
 /// so they arrive after what was logged meanwhile. The other messages keep
-/// their order, and the timeline's indexes follow.
+/// their order, and the timeline's indexes follow. Each entry is nested as the
+/// message after it is, so it is inside the console group it stands in and
+/// never ends one for the messages that follow.
 fn order_custom_messages(rec: &mut Recording) {
     if !rec.console.iter().any(|m| m.source == ConsoleSource::Custom) {
         return;
@@ -1883,6 +1879,14 @@ fn order_custom_messages(rec: &mut Recording) {
     for entry in &mut rec.timeline {
         if let Entry::ConsoleError { index, .. } = entry {
             *index = moved_to[*index];
+        }
+    }
+    let mut depth = 0;
+    for message in rec.console.iter_mut().rev() {
+        if message.source == ConsoleSource::Custom {
+            message.depth = depth;
+        } else {
+            depth = message.depth;
         }
     }
 }
@@ -2897,6 +2901,46 @@ pub(crate) mod tests {
                 .any(|e| matches!(e, Entry::ConsoleError { index: 3, .. })),
             "{:?}",
             rec.timeline
+        );
+    }
+
+    #[test]
+    fn an_entry_read_late_stays_inside_the_console_group_it_was_posted_in() {
+        let log = |t: f64, kind: &str, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": kind, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let custom = |t: f64, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "stepcast": {"custom": "log"}, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let rec = build(&[
+            log(10.0, "startGroupCollapsed", "group"),
+            log(20.0, "log", "a"),
+            log(40.0, "log", "b"),
+            log(50.0, "endGroup", ""),
+            log(60.0, "log", "after"),
+            // Read a second after they were posted, when the group had closed.
+            custom(30.0, "inside"),
+            custom(55.0, "outside"),
+        ]);
+        let nesting: Vec<_> = rec.console.iter().map(|m| (m.text.as_str(), m.depth)).collect();
+        assert_eq!(
+            nesting,
+            [
+                ("group", 0),
+                ("a", 1),
+                ("inside", 1),
+                ("b", 1),
+                ("outside", 0),
+                ("after", 0),
+            ]
         );
     }
 
