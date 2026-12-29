@@ -2134,7 +2134,9 @@ function typedPage(value, { type = 'text', tag = 'input' } = {}) {
   const page = loadPage();
   const field = el(tag, { attrs: { type }, props: { value } });
   const fields = [field];
-  page.context.document.querySelectorAll = () => fields;
+  page.context.document.querySelectorAll = (selector) => (selector.includes('password') ? fields.filter((one) => one.type === 'password') : fields);
+  // Arming looks at the fields there are.
+  page.inject();
   return { page, field, fields };
 }
 
@@ -2145,8 +2147,8 @@ function clicked(page, make) {
   return `${name}|${context}`;
 }
 
-test('nothing a step says about an element repeats what a field holds, wherever the page copied it', () => {
-  const { page } = typedPage('violet harbor 4821');
+test('nothing a step says about an element repeats a secret, however the page split or restyled it', () => {
+  const { page } = typedPage('violet harbor 4821', { type: 'password' });
   const button = (options) => el('button', { ...options, attrs: { type: 'button', ...options.attrs } });
   const echoes = [
     () => button({ text: 'Copy violet harbor 4821' }),
@@ -2184,7 +2186,9 @@ test('a field since cleared still counts, typed or written by a password manager
 
 test('the boxes of a code typed a character each stand for one value', () => {
   const { page, fields } = typedPage('');
-  fields.splice(0, 1, ...['4', '8', '2', '1'].map((value) => el('input', { attrs: { type: 'text', maxlength: '1' }, props: { value } })));
+  const boxes = ['4', '8', '2', '1'].map((value) => el('input', { attrs: { type: 'text', maxlength: '1' }, props: { value } }));
+  fields.splice(0, 1, ...boxes);
+  page.inject();
   assert.equal(clicked(page, () => el('button', { text: 'Code 4821' })), '|');
 });
 
@@ -2263,4 +2267,49 @@ test('a blank click waits for a late change, and holds up nothing meanwhile', ()
   // A render after a request.
   observed();
   assert.equal(page.sent.length, 1);
+});
+
+test('another value is looked for as a whole phrase, or as a whole word if it is one', () => {
+  const says = (value, text) => {
+    const { page } = typedPage(value);
+    return clicked(page, () => el('button', { text })).split('|')[0];
+  };
+  assert.equal(says('headphones', 'Sony Wireless Headphone'), 'Sony Wireless Headphone');
+  assert.equal(says('head', 'Headphones'), 'Headphones');
+  assert.equal(says('headphones', 'All Headphones here'), '');
+  assert.equal(says('Priya', 'Hi Priya!'), '');
+  assert.equal(says('priya sharma', 'Signed in as  Priya\n Sharma'), '');
+  assert.equal(says('priya sharma', 'Priya'), 'Priya');
+  // Cut short at its length, or by the page.
+  assert.equal(says('violet harbor at dawn', 'Draft: violet harbor…'), '');
+  assert.equal(says('violet harbor', 'More…'), 'More…');
+  assert.equal(says('ab', 'ab'), 'ab');
+});
+
+test('a value shaped like a secret is one, wherever it is typed', () => {
+  for (const [value, text] of [
+    ['4111 1111 1111 1111', 'Card 1111'],
+    ['ghp_abcdefghijklmnopqrstuvwxyz012345', 'ghp_abcdef'],
+  ]) {
+    const { page } = typedPage(value);
+    assert.equal(clicked(page, () => el('button', { text })), '|', value);
+  }
+});
+
+test('a password, a one-time code and a card field are secret fields', () => {
+  for (const attrs of [{ type: 'text', autocomplete: 'one-time-code' }, { type: 'text', autocomplete: 'cc-number' }, { type: 'text', name: 'otp' }]) {
+    const { page, fields } = typedPage('');
+    fields.splice(0, 1, el('input', { attrs, props: { value: '918273' } }));
+    page.inject();
+    assert.equal(clicked(page, () => el('button', { text: 'Ends 273' })), '|', JSON.stringify(attrs));
+  }
+});
+
+test('what a field held before it was cut back or replaced still counts', () => {
+  const { page, field } = typedPage('');
+  for (const value of ['violet', 'violet harbor', 'violet', 'x']) {
+    field.value = value;
+    page.fire('input', field);
+  }
+  assert.equal(clicked(page, () => el('button', { text: 'Send violet harbor' })), '|');
 });
