@@ -123,6 +123,10 @@ try {
     await sleep(1500);
     await page.send('Page.reload');
     await sleep(1500);
+    // Away and back to a document that began while recording. (The first one
+    // was open already, and its listener comes before stepcast's there.)
+    await page.send('Page.navigate', { url: `http://${base}/third` });
+    await sleep(1500);
     await page.evaluate('history.back()');
     await sleep(1500);
     // Another tab, not recorded, loads while this one is.
@@ -131,9 +135,10 @@ try {
   console.log(seen.join(' '));
   const times = (message) => seen.filter((text) => text === message).length;
   for (const moment of ['parse', 'dcl', 'load']) {
-    check(`after a navigation and a reload, the post at ${moment} is kept`, times(`second:${moment}`) === 2, times(`second:${moment}`));
+    // Twice by the navigation and the reload; back may load it a third time.
+    check(`after a navigation and a reload, the post at ${moment} is kept`, times(`second:${moment}`) >= 2 && times(`third:${moment}`) === 1, seen);
   }
-  check('after going back, the page is heard', times('first:restored') + times('first:parse') >= 1, seen);
+  check('after going back, the page is heard', times('second:restored') === 1 || times('second:parse') === 3, seen);
   check('a tab that is not recorded is not heard', seen.every((text) => !text.startsWith('other:')), seen);
 } finally {
   child.kill();
