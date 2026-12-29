@@ -656,8 +656,8 @@ impl Redactor {
     }
 
     /// The public IP addresses in a header that passes on where a request
-    /// came from (`X-Forwarded-For: [redacted], 10.0.0.2`), masked, and
-    /// remembered if the header names the client
+    /// came from (`X-Forwarded-For: [redacted], 10.0.0.2`), masked, and the
+    /// first remembered if the header names the client
     /// ([`rules::remembers_address_header`]); the rest, private and local
     /// addresses among it, kept. In `Forwarded`, only the `for=` values.
     /// `None` when it holds none.
@@ -672,10 +672,12 @@ impl Redactor {
         }
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
-        for span in spans {
+        // Only the first address is the client's: the hops after it in
+        // `X-Forwarded-For` are proxies'.
+        for (index, span) in spans.into_iter().enumerate() {
             out.push_str(&text[last..span.start]);
             let address = &text[span.clone()];
-            out.push_str(&if rules::remembers_address_header(name) {
+            out.push_str(&if index == 0 && rules::remembers_address_header(name) {
                 self.mask_as(address, Recall::Address)
             } else {
                 self.mask_only(address)
@@ -2876,6 +2878,52 @@ mod tests {
         assert_eq!(r.redact_text("\u{e}49.36.17.2011\t"), "\u{e}[redacted]1\t");
         // `49.36.1.2` then `5` may be `49.36.1.25`, another address.
         assert_eq!(r.redact_text("x 49.36.1.25 y"), "x 49.36.1.25 y");
+    }
+
+    #[test]
+    fn many_addresses_never_push_a_secret_out_of_memory() {
+        let mut r = Redactor::new();
+        let mut login = json!({"requestId": "1", "request": {"url": "https://a.test/login", "method": "POST", "headers": {"Content-Type": "application/json"}, "postData": "{\"password\": \"tangerine-otter-42\"}"}});
+        r.redact_cdp_event("Network.requestWillBeSent", &mut login);
+        let mut first = json!({"X-Real-IP": "49.36.17.201"});
+        r.redact_headers(&mut first);
+        // A body that lists many clients, and many requests that name others.
+        let rows: Vec<Value> = (0..1500)
+            .map(|i| json!({"client_ip": format!("49.36.{}.{}", i / 250, i % 250 + 1)}))
+            .collect();
+        let mut body = json!({"requestId": "2", "body": json!({"rows": rows}).to_string(), "base64Encoded": false, "mimeType": "application/json"});
+        r.redact_cdp_event("Network.responseBody", &mut body);
+        for i in 0..1100 {
+            let mut h = json!({"X-Real-IP": format!("49.37.{}.{}", i / 250, i % 250 + 1)});
+            r.redact_headers(&mut h);
+        }
+        assert_eq!(r.redact_text("after tangerine-otter-42"), "after [redacted]");
+        assert_eq!(r.redact_text("from 49.36.17.201"), "from [redacted]");
+    }
+
+    #[test]
+    fn only_the_client_address_is_remembered_and_only_whole() {
+        let mut r = Redactor::new();
+        // A response that echoes X-Forwarded-For with the server's own hop.
+        let mut h = json!({"X-Forwarded-For": "49.36.17.201, 151.101.1.69"});
+        r.redact_headers(&mut h);
+        assert_eq!(h["X-Forwarded-For"], "[redacted], [redacted]");
+        assert_eq!(r.redact_text("served by 151.101.1.69"), "served by 151.101.1.69");
+        assert_eq!(r.redact_text("from 49.36.17.201"), "from [redacted]");
+        // A longer address that only starts or ends like a remembered one.
+        assert_eq!(r.redact_text("v 49.36.17.201.5"), "v 49.36.17.201.5");
+        assert_eq!(r.redact_text("v 5.49.36.17.201"), "v 5.49.36.17.201");
+        let mut h = json!({"X-Client-IP": "2401:4900:1c2a:8f3e::12"});
+        r.redact_headers(&mut h);
+        assert_eq!(r.redact_text("at 2401:4900:1c2a:8f3e::12 ok"), "at [redacted] ok");
+        assert_eq!(
+            r.redact_text("at 2401:4900:1c2a:8f3e::12:5 ok"),
+            "at 2401:4900:1c2a:8f3e::12:5 ok"
+        );
+        assert_eq!(
+            r.redact_text("at 12:2401:4900:1c2a:8f3e::12 ok"),
+            "at 12:2401:4900:1c2a:8f3e::12 ok"
+        );
     }
 
     #[test]

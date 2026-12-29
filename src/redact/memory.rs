@@ -56,6 +56,11 @@ const MAX_ADDED: usize = 1024;
 /// Values remembered from WebSocket messages, apart from the others
 /// ([`SecretMemory::remember_from_frames`]).
 const MAX_FROM_FRAMES: usize = 1024;
+/// At most this many IP addresses are remembered ([`Recall::Address`]),
+/// apart from the other values: the first ones, the person's own from the
+/// first requests' headers, are kept, and a page listing many addresses
+/// neither pushes them out nor any secret.
+const MAX_ADDRESSES: usize = 32;
 /// Longer values are not remembered. Large JSON Web Tokens are still found by shape.
 const MAX_VALUE_LEN: usize = 4096;
 /// How many new values wait in the small tier before a batch moves to the large one.
@@ -144,6 +149,9 @@ pub struct SecretMemory {
     frames: Tier,
     /// The values of `known` that only `frames` holds.
     frames_only: HashSet<String>,
+    /// IP addresses of the person's machine, with a budget of their own
+    /// ([`SecretMemory::remember_address`]).
+    addresses: Tier,
     /// Where in a text a value of either tier could end.
     filter: EndFilter,
     /// The stretches of the last text the automatons read, kept for reuse.
@@ -165,6 +173,7 @@ impl Default for SecretMemory {
             added_only: HashSet::new(),
             frames: Tier::new(DIRECT_SEARCH_WORK),
             frames_only: HashSet::new(),
+            addresses: Tier::new(DIRECT_SEARCH_WORK),
             filter: EndFilter::default(),
             stretches: Vec::new(),
         }
@@ -191,7 +200,7 @@ struct EndFilter {
     /// A value shorter than [`GRAM`] bytes is remembered: it could end anywhere.
     everywhere: bool,
     /// The tiers' versions the bits were set from.
-    versions: (u64, u64, u64, u64),
+    versions: (u64, u64, u64, u64, u64),
     /// Read every text whole, as before the filter, to compare with.
     #[cfg(test)]
     off: bool,
@@ -199,8 +208,14 @@ struct EndFilter {
 
 impl EndFilter {
     /// Sets the bits from the values of both tiers, if they changed since.
-    fn update(&mut self, settled: &Tier, recent: &Tier, added: &Tier, frames: &Tier) {
-        let versions = (settled.version, recent.version, added.version, frames.version);
+    fn update(&mut self, settled: &Tier, recent: &Tier, added: &Tier, frames: &Tier, addresses: &Tier) {
+        let versions = (
+            settled.version,
+            recent.version,
+            added.version,
+            frames.version,
+            addresses.version,
+        );
         if self.versions == versions {
             return;
         }
@@ -217,6 +232,7 @@ impl EndFilter {
             .chain(&recent.values)
             .chain(&added.values)
             .chain(&frames.values)
+            .chain(&addresses.values)
         {
             let bytes = value.as_bytes();
             if bytes.len() < GRAM {
@@ -436,6 +452,9 @@ impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
+        if recall == Recall::Address {
+            return self.remember_address(value);
+        }
         if self.frozen || !worth_remembering(value, recall) {
             return false;
         }
@@ -472,6 +491,23 @@ impl SecretMemory {
         self.settled.invalidate();
     }
 
+    /// Remembers `value`, an IP address of the person's machine, in a tier
+    /// of its own with room for [`MAX_ADDRESSES`]: once full, later
+    /// addresses are not remembered, so neither the first ones nor any other
+    /// value is ever pushed out by them.
+    fn remember_address(&mut self, value: &str) -> bool {
+        if self.frozen
+            || self.addresses.values.len() >= MAX_ADDRESSES
+            || !worth_remembering(value, Recall::Address)
+            || !self.known.insert(value.to_string())
+        {
+            return false;
+        }
+        self.generation += 1;
+        self.addresses.push(value.to_string());
+        true
+    }
+
     /// Whether `value` is remembered apart ([`SecretMemory::remember_added`]).
     #[cfg(test)]
     pub(super) fn is_added(&self, value: &str) -> bool {
@@ -489,21 +525,23 @@ impl SecretMemory {
     /// The tiers' choice between a direct search and the automaton, which
     /// every search moves on: a second reading puts it back, so the first
     /// readings after it choose as they always did.
-    pub(super) fn search_state(&self) -> [(bool, usize); 4] {
+    pub(super) fn search_state(&self) -> [(bool, usize); 5] {
         [
             (self.settled.built, self.settled.direct_search_left),
             (self.recent.built, self.recent.direct_search_left),
             (self.added.built, self.added.direct_search_left),
             (self.frames.built, self.frames.direct_search_left),
+            (self.addresses.built, self.addresses.direct_search_left),
         ]
     }
 
-    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 4]) {
+    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 5]) {
         [
             (self.settled.built, self.settled.direct_search_left),
             (self.recent.built, self.recent.direct_search_left),
             (self.added.built, self.added.direct_search_left),
             (self.frames.built, self.frames.direct_search_left),
+            (self.addresses.built, self.addresses.direct_search_left),
         ] = state;
     }
 
@@ -525,6 +563,9 @@ impl SecretMemory {
     /// remember are kept, and forgotten, exactly as without it.
     pub fn remember_added(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
+        if recall == Recall::Address {
+            return self.remember_address(value);
+        }
         if self.frozen || !worth_remembering(value, recall) {
             return false;
         }
@@ -555,6 +596,9 @@ impl SecretMemory {
     /// session gave (which main, without messages, keeps).
     pub fn remember_from_frames(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
+        if recall == Recall::Address {
+            return self.remember_address(value);
+        }
         if self.frozen || self.known.contains(value) || !worth_remembering(value, recall) {
             return false;
         }
@@ -626,14 +670,20 @@ impl SecretMemory {
             .saturating_mul(BUDGET_PER_BYTE)
             .saturating_add(BUDGET_BASE);
         let mut found = Found::default();
-        self.filter
-            .update(&self.settled, &self.recent, &self.added, &self.frames);
+        self.filter.update(
+            &self.settled,
+            &self.recent,
+            &self.added,
+            &self.frames,
+            &self.addresses,
+        );
         let mut stretches = std::mem::take(&mut self.stretches);
         self.filter.stretches(text.as_bytes(), &mut stretches);
         if tiers != Tiers::Frames {
             self.settled.search(text, &stretches, &mut budget, &mut found);
             self.recent.search(text, &stretches, &mut budget, &mut found);
             self.added.search(text, &stretches, &mut budget, &mut found);
+            self.addresses.search(text, &stretches, &mut budget, &mut found);
         }
         if tiers != Tiers::Ordinary {
             self.frames.search(text, &stretches, &mut budget, &mut found);
@@ -712,6 +762,9 @@ fn is_token_byte(b: u8) -> bool {
 /// escape counts as a boundary. The byte after the match is checked first: in
 /// a long run of token characters that rejects every match but the last.
 fn is_whole_token(text: &[u8], start: usize, end: usize) -> bool {
+    if continues_address(text, start, end) {
+        return false;
+    }
     let ends_token = is_token_byte(text[end - 1]);
     if ends_token
         && text
@@ -724,10 +777,32 @@ fn is_whole_token(text: &[u8], start: usize, end: usize) -> bool {
     !starts_token || start == 0 || !is_token_byte(text[start - 1]) || follows_escape(text, start)
 }
 
+/// Whether the address at `text[start..end]` goes on past the match: an
+/// IPv6 address with a hex digit or `:` next to it (`2401:db8::1` inside
+/// `2401:db8::1:5`), an IPv4 address with `.` and a digit next to it
+/// (`49.36.17.201.5`, `5.49.36.17.201`).
+fn continues_address(text: &[u8], start: usize, end: usize) -> bool {
+    let value = &text[start..end];
+    let before = start.checked_sub(1).map(|at| text[at]);
+    let after = text.get(end).copied();
+    if value.contains(&b':') {
+        let joins = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_hexdigit() || b == b':');
+        return (joins(before) || joins(after))
+            && std::str::from_utf8(value).is_ok_and(|v| v.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let dotted_digit =
+        |dot: Option<u8>, digit: Option<&u8>| dot == Some(b'.') && digit.is_some_and(u8::is_ascii_digit);
+    (dotted_digit(after, text.get(end + 1))
+        || dotted_digit(before, start.checked_sub(2).and_then(|at| text.get(at))))
+        && std::str::from_utf8(value).is_ok_and(|v| v.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
 /// Whether `value`, an IPv4 address, ends where it is even with the byte
-/// `next` after it: `next` is no digit, or no octet could take it (`.201`
-/// then `1`, `.47` then `9`), as in binary data that runs a remembered
-/// address into the next field.
+/// `next` after it: `next` is no digit, or no octet could take that digit
+/// after the last one (`.201` then `1`, `.47` then `9`), as in binary data
+/// that runs a remembered address into the next field. Only that one digit
+/// is weighed: the digits after it are left as they are (`49.36.17.25`
+/// is found in `49.36.17.2599`).
 fn ends_address(value: &[u8], next: u8) -> bool {
     if !next.is_ascii_digit() || value.iter().filter(|&&b| b == b'.').count() != 3 {
         return false;
