@@ -68,6 +68,11 @@
     return `"${String(text).replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ')}"`;
   }
 
+  /** An attribute's value as the page had it: the classes rrweb adds while replaying (`:hover`, `rrweb-paused`) taken out. */
+  function pageValue(name, value) {
+    return name === 'class' ? String(value ?? '').split(/\s+/).filter((c) => c && !c.startsWith(':') && !c.startsWith('rrweb-')).join(' ') : value;
+  }
+
   const TEST_ID_ATTRIBUTES = ['data-testid', 'data-test', 'data-test-id', 'data-qa', 'data-cy'];
   /** Attributes a selector may name an element by, after its id and test ids. */
   const NAMING_ATTRIBUTES = ['name', 'aria-label', 'placeholder', 'type', 'role', 'title', 'alt', 'href'];
@@ -130,7 +135,7 @@
         out.push(`${tag}[${name}=${cssString(value)}]`);
       }
     }
-    const classes = String(el.getAttribute('class') ?? '')
+    const classes = pageValue('class', el.getAttribute('class'))
       .split(/\s+/)
       .filter((name) => name && usable(name) && !MADE_UP_CLASS.test(name));
     if (classes.length > 0) {
@@ -349,8 +354,17 @@
     return node && node.isConnected !== false && node.nodeType === 1 ? node : null;
   }
 
-  /** Two computed values that say the same: `rgb(0, 0, 0)` and `rgb(0,0,0)`. */
-  const sameValue = (a, b) => String(a ?? '').replace(/\s+/g, '') === String(b ?? '').replace(/\s+/g, '');
+  /**
+   * Two computed values that say the same: `rgb(0, 0, 0)` and `rgb(0,0,0)`,
+   * or lengths within half a pixel (`31px` and `31.5px`: the live page and
+   * the replay round sub-pixel layout differently).
+   */
+  const sameValue = (a, b) => {
+    const [x, y] = [String(a ?? '').replace(/\s+/g, ''), String(b ?? '').replace(/\s+/g, '')];
+    if (x === y) return true;
+    const px = /^(-?[\d.]+)px$/;
+    return px.test(x) && px.test(y) && Math.abs(Number(px.exec(x)[1]) - Number(px.exec(y)[1])) <= 0.5;
+  };
 
   /**
    * The step whose element `id` was, recorded closest to `at` and within
@@ -368,7 +382,9 @@
 
   /** The recorded values next to the replay's, each marked when they differ. */
   function compareStyles(recorded, computed) {
-    return Object.entries(recorded ?? {}).map(([property, value]) => ({
+    const given = Object.keys(recorded ?? {});
+    const order = [...KEY_PROPERTIES.filter((p) => given.includes(p)), ...given.filter((p) => !KEY_PROPERTIES.includes(p))];
+    return order.map((property) => [property, recorded[property]]).map(([property, value]) => ({
       property,
       recorded: value,
       replay: computed(property),
@@ -537,7 +553,8 @@
     const shortName = (el) => {
       const masked = inMaskedArea(el);
       const id = !masked && usable(el.getAttribute('id')) ? `#${el.getAttribute('id')}` : '';
-      const classes = masked ? [] : String(el.getAttribute('class') ?? '').split(/\s+/).filter((c) => c && !isMasked(c)).slice(0, 2);
+      // Not rrweb's own `:hover`, which it sets to replay the pointer's hover.
+      const classes = masked ? [] : pageValue('class', el.getAttribute('class')).split(/\s+/).filter((c) => c && !isMasked(c)).slice(0, 2);
       return `${tagOf(el)}${id}${classes.map((c) => `.${c}`).join('')}`;
     };
 
@@ -783,10 +800,13 @@
         return null;
       }
       const masked = inMaskedArea(node);
-      const attrs = Array.from(node.attributes ?? []).filter((a) => a.name !== '_csstext').slice(0, 4);
+      const every = Array.from(node.attributes ?? [])
+        .map((a) => ({ name: a.name, value: pageValue(a.name, a.value) }))
+        .filter((a) => a.name !== '_csstext' && !(a.name === 'class' && !a.value));
+      const attrs = every.slice(0, 4);
       const start = h('span', { class: 'inspect-tag' }, `<${tagOf(node)}`,
         ...attrs.map((a) => h('span', {}, ' ', h('span', { class: 'dt-key', text: a.name }), '=', h('span', { class: 'dt-string', text: `"${short(masked && a.name !== 'class' ? '…' : a.value, 40)}"` }))),
-        node.attributes.length > attrs.length ? ' …' : '', '>');
+        every.length > attrs.length ? ' …' : '', '>');
       const kids = Array.from(node.childNodes).filter((c) => c.nodeType === 1 || (c.nodeType === 3 && squash(c.textContent)));
       const row = h('div', { class: `dt-node inspect-node${node === current ? ' current' : ''}` });
       const lineEl = h('div', { class: 'inspect-line', tabindex: '0', role: 'treeitem', 'aria-selected': String(node === current) }, start);
@@ -954,7 +974,9 @@
       const css = selectorFor(el, count);
       const xpath = xpathFor(el);
       const locator = locatorFor(el, css, { sameName, sameText });
-      const attrs = Array.from(el.attributes).filter((a) => a.name !== '_csstext');
+      const attrs = Array.from(el.attributes)
+        .map((a) => ({ name: a.name, value: pageValue(a.name, a.value) }))
+        .filter((a) => a.name !== '_csstext' && !(a.name === 'class' && !a.value));
       const recorded = recordedStep(stepStyles, pinnedId, player.now());
       const value = (property) => cs.getPropertyValue(property);
       const missing = missingFor(player.missing, value('font-family'), (media) => {

@@ -223,7 +223,10 @@ test('a step’s recorded style is matched by node and moment, and differences a
   assert.equal(recordedStep(styles, 7, 5000), null, 'no step on this node near this moment');
   const computed = { color: 'rgb(255,0,0)', 'font-size': '16px' };
   const rows = compareStyles(styles[1].style, (p) => computed[p]);
-  assert.deepEqual(rows.map(({ property, differs }) => [property, differs]), [['color', false], ['font-size', true]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(rows.map(({ property, differs }) => [property, differs]))), [['font-size', true], ['color', false]]);
+  // Sub-pixel rounding is not a difference; half a pixel more is.
+  const lengths = compareStyles({ height: '31.5px', width: '100px' }, (p) => ({ height: '31px', width: '101px' })[p]);
+  assert.deepEqual(JSON.parse(JSON.stringify(lengths.map(({ property, differs }) => [property, differs]))), [['width', true], ['height', false]]);
   assert.ok(KEY_PROPERTIES.includes('z-index') && KEY_PROPERTIES.includes('overflow'));
 });
 
