@@ -50,6 +50,8 @@ const EVENTS = [
 export const MAX_OPEN_REQUESTS = 5000;
 /** How long a request the debugger saw start is waited for (see NetworkLog.adopt). */
 export const ADOPT_MS = 30_000;
+/** How far apart the debugger's start of a request and its resource timing's may be. */
+const ADOPTED_START_MS = 2000;
 
 /** chrome.webRequest resource types, as the debugger names them. */
 const RESOURCE_TYPES = {
@@ -292,10 +294,28 @@ export class NetworkLog {
    */
   adopt(requests) {
     const until = Date.now() + ADOPT_MS;
-    for (const { requestId, url, method } of requests) {
+    for (const request of requests) {
       if (this.adopted.length >= MAX_OPEN_REQUESTS) break;
-      this.adopted.push({ requestId, url: withoutFragment(url), method, until });
+      this.adopted.push({ ...request, url: withoutFragment(request.url), until });
     }
+  }
+
+  /**
+   * The request the debugger saw start that ended as `end` says
+   * (`{url, start}`, from the page's resource timing: the same address,
+   * started within ADOPTED_START_MS of when the debugger saw it start),
+   * taken off the list, or null: one chrome.webRequest has seen is no
+   * longer on it.
+   */
+  takeEnded(end) {
+    const url = withoutFragment(end?.url);
+    let best = -1;
+    for (let i = 0; i < this.adopted.length; i += 1) {
+      const request = this.adopted[i];
+      if (request.url !== url || !Number.isFinite(request.t) || Math.abs(request.t - end.start) > ADOPTED_START_MS) continue;
+      if (best === -1 || Math.abs(request.t - end.start) < Math.abs(this.adopted[best].t - end.start)) best = i;
+    }
+    return best === -1 ? null : this.adopted.splice(best, 1)[0];
   }
 
   /** The request the debugger saw start that `details` is an event of, taken off the list, or null. */

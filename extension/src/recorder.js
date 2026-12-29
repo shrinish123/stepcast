@@ -616,6 +616,8 @@ const SHOTS_WHILE_SHOWN =
   'until Chrome lets stepcast debug it again (asked every second).';
 const NO_VIDEO =
   'The video starts only once Chrome lets stepcast debug the tab (asked again every second): Chrome films a tab for stepcast through the debugger, or through tab capture, which it allows only on a tab the stepcast popup was opened on.';
+/** Starts of a video waiting for the debugger tried again at once, at most. */
+const VIDEO_RETRIES = 3;
 const VIDEO_NEVER_STARTED = `could not start: Chrome did not let stepcast debug the tab at any point after the video was asked for, and ${NO_SCREENCAST.replace('the tab is recorded without the debugger, and ', '')}`;
 
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
@@ -656,6 +658,30 @@ async function tabShown(tabId) {
 }
 
 /** Whether a script can run in the top document of `tabId`: what recording without the debugger needs. */
+/**
+ * Runs in the page: when each of the requests for `urls` that have ended
+ * started and ended, by the wall clock, with its status and its size, from
+ * the resource timing.
+ */
+function resourceEnds(urls) {
+  try {
+    const wanted = new Set(urls);
+    const origin = performance.timeOrigin;
+    return performance
+      .getEntriesByType('resource')
+      .filter((entry) => wanted.has(entry.name) && entry.responseEnd > 0)
+      .map((entry) => ({
+        url: entry.name,
+        start: origin + entry.startTime,
+        end: origin + entry.responseEnd,
+        status: entry.responseStatus || 0,
+        size: entry.transferSize || 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 async function canScript(tabId, ms) {
   try {
     await withTimeout(chrome.scripting.executeScript({ target: { tabId }, func: () => true }), ms, 'the page did not answer');
@@ -810,6 +836,8 @@ class Session {
      * starts when the debugger is back (see startVideo).
      */
     this.videoLater = false;
+    /** Starts of that video tried again at once, as the debugger was back already (see startVideo). */
+    this.videoRetries = 0;
     /** The attempt to attach the debugger again under way, if any (see reattach). */
     this.reattaching = null;
     /** The tab's requests from chrome.webRequest, while without the debugger. */
@@ -1101,7 +1129,8 @@ export class Recorder {
     try {
       how = await this.video.start(session, (message) => this.post(session, message), {
         noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
-        later: () => this.isCurrent(session) && !session.stopping && session.debuggerFree,
+        // Chrome's detach event can come after the command it failed.
+        later: (cutOff) => this.isCurrent(session) && !session.stopping && (cutOff || session.debuggerFree),
       });
     } finally {
       // The popup says why the video asked for is missing. Taken however
@@ -1111,8 +1140,12 @@ export class Recorder {
     }
     if (how !== 'later' || !this.isCurrent(session) || session.stopping) return;
     session.videoLater = true;
-    // The debugger came back while the start found out it had gone.
-    if (session.debugger === 'attached') await this.startVideo(session);
+    // The debugger came back while the start found out it had gone (a few
+    // times at most, should Chrome fail the screencast without a detach).
+    if (session.debugger === 'attached' && session.videoRetries < VIDEO_RETRIES) {
+      session.videoRetries += 1;
+      await this.startVideo(session);
+    }
   }
 
   /** Times the screenshots of `session`'s steps. */
@@ -2064,9 +2097,49 @@ export class Recorder {
       if (typeof url !== 'string' || typeof verb !== 'string') return;
       // A redirect's next hop keeps its place.
       if (!session.inFlight.has(id) && session.inFlight.size >= MAX_IN_FLIGHT) return;
-      session.inFlight.set(id, { url, method: verb });
+      session.inFlight.set(id, { url, method: verb, type: params.type, t: Date.now(), responded: false });
+    } else if (method === 'Network.responseReceived') {
+      const request = session.inFlight.get(id);
+      if (request) request.responded = true;
     } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
       session.inFlight.delete(id);
+    }
+  }
+
+  /**
+   * Ends the requests in flight when the debugger was cut off that ended
+   * before chrome.webRequest was listening, from the page's resource timing
+   * (the top document's: a request of the page's own frames there, and its
+   * fetches): its response's status, if the debugger had not seen it, and
+   * when it ended. Those still in flight are left to chrome.webRequest.
+   * A page that filled its resource timing buffer (250 entries unless it
+   * asks for more) tells of no later ones.
+   */
+  async endFromTiming(session, requests) {
+    if (requests.length === 0) return;
+    let ends;
+    try {
+      const results = await withTimeout(
+        chrome.scripting.executeScript({ target: { tabId: session.target.tabId }, func: resourceEnds, args: [requests.map((request) => request.url)] }),
+        this.timeouts.script,
+        'reading the resource timing timed out',
+      );
+      ends = results?.find((result) => result.frameId === 0)?.result ?? results?.[0]?.result;
+    } catch {
+      return;
+    }
+    if (!Array.isArray(ends) || !this.isCurrent(session) || !session.network) return;
+    for (const end of ends) {
+      const request = session.network.takeEnded(end);
+      if (!request) continue;
+      const t = Number.isFinite(end.end) ? Math.min(end.end, Date.now()) : Date.now();
+      if (!request.responded && Number.isSafeInteger(end.status) && end.status > 0) {
+        const response = { url: request.url, status: end.status, statusText: '', headers: {}, mimeType: '' };
+        this.post(session, messages.cdp(session.id, t, 'Network.responseReceived', { requestId: request.requestId, type: request.type ?? 'Other', response }));
+      }
+      const finished = { requestId: request.requestId };
+      if (Number.isSafeInteger(end.size) && end.size > 0) finished.encodedDataLength = end.size;
+      this.post(session, messages.cdp(session.id, t, 'Network.loadingFinished', finished));
     }
   }
 
@@ -2703,9 +2776,13 @@ export class Recorder {
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
     });
     session.network.start();
-    // The requests the debugger saw start end as chrome.webRequest sees them end.
-    session.network.adopt([...session.inFlight].map(([requestId, request]) => ({ requestId, ...request })));
+    // The requests the debugger saw start end as chrome.webRequest sees them
+    // end, or, those that ended before it was listening, as the page's
+    // resource timing says they did.
+    const inFlight = [...session.inFlight].map(([requestId, request]) => ({ requestId, ...request }));
     session.inFlight.clear();
+    session.network.adopt(inFlight);
+    this.endFromTiming(session, inFlight);
     this.keeper.hold(session.id);
     // The load the debugger saw start (often the one that brought the other
     // extension's frame) is a new page when the tab says it arrived.

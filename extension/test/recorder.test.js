@@ -1754,6 +1754,30 @@ test('requests in flight when the debugger is cut off end as chrome.webRequest s
   await recorder.stopAll();
 });
 
+test('requests that ended while chrome.webRequest was not yet listening end as the page\'s resource timing says', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  const started = Date.now();
+  emit('Network.requestWillBeSent', { requestId: 'R-gone', type: 'Fetch', request: { url: 'https://app.test/gone', method: 'GET', headers: {} } });
+  emit('Network.requestWillBeSent', { requestId: 'R-still', type: 'Fetch', request: { url: 'https://app.test/still', method: 'GET', headers: {} } });
+  fake.scriptResult = (injection) =>
+    injection.func?.name === 'resourceEnds'
+      ? [{ frameId: 0, result: [{ url: 'https://app.test/gone', start: started, end: started, status: 204, size: 300 }] }]
+      : [];
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => host.sent.some((m) => m.method === 'Network.loadingFinished' && m.params.requestId === 'R-gone'));
+  const gone = host.sent.filter((m) => m.params?.requestId === 'R-gone').map((m) => m.method);
+  assert.deepEqual(gone, ['Network.requestWillBeSent', 'Network.responseReceived', 'Network.loadingFinished']);
+  assert.equal(host.sent.find((m) => m.method === 'Network.responseReceived' && m.params.requestId === 'R-gone').params.response.status, 204);
+  assert.equal(host.sent.find((m) => m.method === 'Network.loadingFinished' && m.params.requestId === 'R-gone').t, started);
+  // The one still in flight is chrome.webRequest's to end.
+  webRequest('onCompleted', { tabId: 7, requestId: '61', frameId: 0, type: 'xmlhttprequest', method: 'GET', url: 'https://app.test/still', statusCode: 200 });
+  assert.ok(host.sent.some((m) => m.method === 'Network.loadingFinished' && m.params.requestId === 'R-still'));
+  await recorder.stopAll();
+});
+
 test('an event from a client Chrome cut off but kept is not recorded, and asks for the debugger at once', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
