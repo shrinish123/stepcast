@@ -1581,7 +1581,8 @@ test('a detach with the tab still open goes on without the debugger, tries again
   assert.deepEqual(modes(host), ['no-debugger', 'debugger']);
   assert.equal(host.sent.find((m) => m.mode === 'debugger').reason, 'Chrome let stepcast debug the tab again');
   assert.equal(recorder.isDebuggerFree(7), false);
-  assert.ok(pageScripts().includes('MAIN:disarm'), 'the page console script is stopped');
+  // The page console script stays for the rest of the recording (see consoleKept).
+  assert.ok(!pageScripts().includes('MAIN:disarm'), 'the page console script stays');
   assert.ok(webRequestListeners() > 0, 'the request in flight is still followed');
   webRequest('onCompleted', { ...request, statusCode: 200 });
   assert.equal(host.sent.at(-1).method, 'Network.loadingFinished');
@@ -1782,6 +1783,76 @@ test('requests that ended while chrome.webRequest was not yet listening end as t
   await recorder.stopAll();
 });
 
+test('a request in flight across a cut-off and the return ends once, as the debugger reports it', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, resourceTimingMs: 60_000 });
+  await recorder.start(tab());
+  emit('Network.requestWillBeSent', { requestId: 'R-slow', type: 'Fetch', request: { url: 'https://app.test/slow', method: 'GET', headers: {} } });
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => webRequestListeners() > 0);
+  const details = { tabId: 7, requestId: '71', frameId: 0, type: 'xmlhttprequest', method: 'GET', url: 'https://app.test/slow' };
+  webRequest('onResponseStarted', { ...details, statusCode: 200, responseHeaders: [] });
+  // The debugger is back while it is still in flight.
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  webRequest('onCompleted', { ...details, statusCode: 200 });
+  emit('Network.loadingFinished', { requestId: 'R-slow', encodedDataLength: 900 });
+  const ends = host.sent.filter((m) => m.method === 'Network.loadingFinished' && m.params.requestId === 'R-slow');
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].params.encodedDataLength, 900);
+  await recorder.stopAll();
+});
+
+test('a WebSocket open across a cut-off and the return keeps its messages from after the return, under its ID', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  emit('Network.webSocketCreated', { requestId: 'WS1', url: 'wss://app.test/live' });
+  const frame = (payloadData) => ({ requestId: 'WS1', timestamp: 1, response: { opcode: 1, mask: false, payloadData } });
+  emit('Network.webSocketFrameReceived', frame('before'));
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  // Without the debugger no API sees the socket's messages.
+  emit('Network.webSocketFrameReceived', frame('while away'));
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  emit('Network.webSocketFrameReceived', frame('after'));
+  const payloads = host.sent.filter((m) => m.method === 'Network.webSocketFrameReceived').map((m) => [m.params.requestId, m.params.response.payloadData]);
+  assert.deepEqual(payloads, [
+    ['WS1', 'before'],
+    ['WS1', 'after'],
+  ]);
+  await recorder.stopAll();
+});
+
+test('a keeper that could not attach is not tried again in the same recording', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  let holds = 0;
+  video.holdDocument = async () => {
+    holds += 1;
+  };
+  video.releaseDocument = () => {};
+  const recorder = new Recorder(host, { reattachDelayMs: 0, reattachEveryMs: 60_000 }, video);
+  await recorder.start(tab());
+  for (let i = 1; i <= 3; i += 1) {
+    fake.attachError = new Error(REFUSED);
+    cutOff();
+    await until(() => recorder.isDebuggerFree(7) && recorder.sessions.get(7).network !== null);
+    await until(() => recorder.sessions.get(7).keeperFailed);
+    fake.attachError = null;
+    for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+    await until(() => recorder.isDebuggerFree(7) === false);
+  }
+  // This fake Chrome has no offscreen document to attach to: tried once.
+  assert.equal(holds, 1);
+  await recorder.stopAll();
+});
+
 test('an event from a client Chrome cut off but kept is not recorded, and asks for the debugger at once', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
@@ -1797,24 +1868,29 @@ test('an event from a client Chrome cut off but kept is not recorded, and asks f
   await recorder.stopAll();
 });
 
-test('console calls the page script sends once the debugger reports them again are left out, those from before are not', async () => {
+test('with the debugger back, the page console script stays, and its messages the debugger reported too are left out', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
   fake.attachError = new Error(REFUSED);
   await recorder.start(tab());
-  const before = Date.now();
   fake.attachError = null;
   for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
   await until(() => modes(host).length === 2);
-  const back = recorder.sessions.get(7).consoleBackAt;
-  assert.ok(back >= before);
-  const entry = (value, t) => ({ kind: 'console', type: 'log', args: [{ type: 'string', value }], t });
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  // The script's last batch, sent as it stops.
-  recorder.sessions.get(7).consoleDraining += 1;
-  recorder.onPageConsole(7, [entry('before', back - 5), entry('twice', back + 1)], 0);
+  assert.equal(recorder.sessions.get(7).consoleArmed, true);
+  const now = Date.now();
+  const args = (value) => [{ type: 'string', value }];
+  // The debugger's report of two calls; the script reports them and one more.
+  emit('Runtime.consoleAPICalled', { type: 'log', args: args('both'), timestamp: now - 20, executionContextId: 1 });
+  emit('Runtime.consoleAPICalled', { type: 'log', args: args('again'), timestamp: now - 10, executionContextId: 1 });
+  const entry = (value, t) => ({ kind: 'console', type: 'log', args: args(value), t });
+  recorder.onPageConsole(7, [entry('both', now - 30), entry('script only', now - 15), entry('again', now - 200)], 0);
+  // The debugger reports one a moment after the script's batch came.
+  recorder.onPageConsole(7, [entry('late', now - 5)], 0);
+  emit('Runtime.consoleAPICalled', { type: 'log', args: args('late'), timestamp: now - 4, executionContextId: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 400));
   const logged = host.sent.filter((m) => m.method === 'Runtime.consoleAPICalled').map((m) => m.params.args[0].value);
-  assert.deepEqual(logged, ['before']);
+  // 'again' is too far apart in time to be the same call.
+  assert.deepEqual(logged.sort(), ['again', 'again', 'both', 'late', 'script only'].sort());
   await recorder.stopAll();
 });
 
@@ -1882,7 +1958,7 @@ test('a video that waited for the debugger in vain says why at the end', async (
   await recorder.stopAll();
   const types = host.sent.map((m) => m.type);
   const end = host.sent.find((m) => m.type === 'video-end');
-  assert.match(end.reason, /^could not start: Chrome did not let stepcast debug the tab at any point/);
+  assert.match(end.reason, /^could not start: stepcast did not get the debugger back before the recording ended/);
   assert.ok(types.indexOf('video-end') < types.indexOf('session-end'), types.join());
 });
 
@@ -2444,7 +2520,7 @@ test('a video asked for without the debugger is not filmed by screencast, and on
   await recorder.stopAll();
 });
 
-test('what the console script sends while it stops is still recorded, at a stop and when the debugger is back', async () => {
+test('what the console script sends while it stops is still recorded at the stop, and the debugger\'s return does not stop it', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 0 });
   fake.attachError = new Error(REFUSED);
@@ -2457,7 +2533,8 @@ test('what the console script sends while it stops is still recorded, at a stop 
   fake.attachError = null;
   for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
   await until(() => modes(host).length === 2);
-  await until(() => host.sent.some((m) => m.params?.args?.[0]?.value === 'last before 7'));
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.sent.some((m) => m.params?.args?.[0]?.value === 'last before 7'), false);
   fake.attachError = new Error(REFUSED);
   const mainScripts = () => fake.scripts.filter((script) => script.world === 'MAIN' && script.files).length;
   const before = mainScripts();

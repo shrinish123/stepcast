@@ -24,9 +24,13 @@ import { OFFSCREEN_URL } from './video-format.js';
 const DEBUGGER_VERSION = '1.3';
 
 export class BannerKeeper {
-  /** @param {{holdDocument(): Promise<void>, releaseDocument(): void}} document the offscreen document's owner */
-  constructor(document) {
+  /**
+   * @param {{holdDocument(): Promise<void>, releaseDocument(): void}} document the offscreen document's owner
+   * @param {() => void} [detached] told when it detaches (the banner goes 5 s later)
+   */
+  constructor(document, detached = () => {}) {
     this.document = document;
+    this.detached = detached;
     /** The recordings it is held for, by session ID. */
     this.holders = new Set();
     /** The debuggee it is attached to, once it is. */
@@ -81,6 +85,7 @@ export class BannerKeeper {
   letGo() {
     const target = this.target;
     this.target = null;
+    this.detached();
     chrome.debugger.detach(target).catch(() => {});
     this.document.releaseDocument();
   }

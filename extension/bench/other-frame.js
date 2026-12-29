@@ -233,8 +233,8 @@ async function run(name, options, server) {
     } else if (name === 'stays') {
       check(backs.length === 0, 'the debugger never comes back');
       check(!video, 'no video starts');
-      check(videoEnd && /^could not start: Chrome did not let stepcast debug the tab at any point/.test(videoEnd.reason), 'the video end says why it never started');
-      check(/A video was asked for, but it did not record: could not start: Chrome did not let stepcast debug the tab/.test(report), 'the report says why there is no video');
+      check(videoEnd && /^could not start: stepcast did not get the debugger back before the recording ended/.test(videoEnd.reason), 'the video end says why it never started');
+      check(/A video was asked for, but it did not record: could not start: stepcast did not get the debugger back before the recording ended/.test(report), 'the report says why there is no video');
       check(/Without the debugger throughout/.test(report), 'the report says it was without the debugger throughout');
     } else {
       check(modes.length === 0, 'the debugger stays throughout');

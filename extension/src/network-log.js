@@ -52,6 +52,29 @@ export const MAX_OPEN_REQUESTS = 5000;
 export const ADOPT_MS = 30_000;
 /** How far apart the debugger's start of a request and its resource timing's may be. */
 const ADOPTED_START_MS = 2000;
+/** How long after the cut-off a request's resource timing may say it started, as clocks go. */
+const CUT_SLACK_MS = 50;
+
+/**
+ * The request in `adopted` (see NetworkLog.adopt) that ended as `end`
+ * says (`{url, start}`, from the page's resource timing), taken off the
+ * list, or null: one with the same address that started before it was
+ * handed over (a request the page makes again after the cut-off is
+ * another), the closest in time to when the debugger saw it start, within
+ * ADOPTED_START_MS.
+ */
+export function takeEnded(adopted, end) {
+  const url = withoutFragment(end?.url);
+  if (!Number.isFinite(end?.start)) return null;
+  let best = -1;
+  for (let i = 0; i < adopted.length; i += 1) {
+    const request = adopted[i];
+    if (request.url !== url || !Number.isFinite(request.t) || end.start > request.cutAt + CUT_SLACK_MS) continue;
+    if (Math.abs(request.t - end.start) > ADOPTED_START_MS) continue;
+    if (best === -1 || Math.abs(request.t - end.start) < Math.abs(adopted[best].t - end.start)) best = i;
+  }
+  return best === -1 ? null : adopted.splice(best, 1)[0];
+}
 
 /** chrome.webRequest resource types, as the debugger names them. */
 const RESOURCE_TYPES = {
@@ -293,32 +316,19 @@ export class NetworkLog {
    * debugger's request ID. Those not seen within ADOPT_MS are let go.
    */
   adopt(requests) {
-    const until = Date.now() + ADOPT_MS;
+    const cutAt = Date.now();
+    const until = cutAt + ADOPT_MS;
     for (const request of requests) {
       if (this.adopted.length >= MAX_OPEN_REQUESTS) break;
-      this.adopted.push({ ...request, url: withoutFragment(request.url), until });
+      this.adopted.push({ ...request, url: withoutFragment(request.url), cutAt, until });
     }
   }
 
-  /**
-   * The request the debugger saw start that ended as `end` says
-   * (`{url, start}`, from the page's resource timing: the same address,
-   * started within ADOPTED_START_MS of when the debugger saw it start),
-   * taken off the list, or null: one chrome.webRequest has seen is no
-   * longer on it.
-   */
+  /** The request the debugger saw start that ended as `end` says, taken off the list (see takeEnded), or null. */
   takeEnded(end) {
-    const url = withoutFragment(end?.url);
-    let best = -1;
-    for (let i = 0; i < this.adopted.length; i += 1) {
-      const request = this.adopted[i];
-      if (request.url !== url || !Number.isFinite(request.t) || Math.abs(request.t - end.start) > ADOPTED_START_MS) continue;
-      if (best === -1 || Math.abs(request.t - end.start) < Math.abs(this.adopted[best].t - end.start)) best = i;
-    }
-    if (best === -1) return null;
-    const [request] = this.adopted.splice(best, 1);
+    const request = takeEnded(this.adopted, end);
     // The caller sends its end now; nothing else may be left to listen for.
-    queueMicrotask(() => this.stopIfDone());
+    if (request) queueMicrotask(() => this.stopIfDone());
     return request;
   }
 
@@ -378,16 +388,17 @@ export class NetworkLog {
    */
   stopNew() {
     this.taking = false;
-    if (this.requests.size === 0 && this.adopted.length === 0) this.stop();
-    else if (this.adopted.length > 0) {
-      // Those never seen again are not waited for past their time.
-      clearTimeout(this.adoptTimer);
-      this.adoptTimer = setTimeout(() => {
-        this.adoptTimer = null;
-        this.adopted = [];
-        if (!this.taking && this.requests.size === 0) this.stop();
-      }, ADOPT_MS);
-    }
+    // The debugger, back, sends the ends of the requests it saw start that
+    // are still in flight, under the same IDs: they are its again. Those
+    // not seen yet are returned, for the page's resource timing to end
+    // those that ended meanwhile (see Recorder.endFromTiming).
+    const left = this.adopted;
+    this.adopted = [];
+    clearTimeout(this.adoptTimer);
+    this.adoptTimer = null;
+    for (const [id, request] of this.requests) if (request.id !== null) this.requests.delete(id);
+    this.stopIfDone();
+    return left;
   }
 
   /** Stops listening, dropping the requests in flight. */

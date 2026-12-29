@@ -579,7 +579,10 @@ export class VideoCapture {
   /** Drops a session's video without telling the host, which is gone. */
   discard(sessionId) {
     const recording = this.recordings.get(sessionId);
-    if (!recording) return;
+    if (!recording) {
+      this.attempts.delete(sessionId);
+      return;
+    }
     recording.post = () => false;
     this.stop(sessionId, 'the stepcast app disconnected');
   }
