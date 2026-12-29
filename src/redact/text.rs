@@ -158,6 +158,8 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
     }
     let mut spans: Vec<Range<usize>> = Vec::new();
     let mut groups: Vec<Range<usize>> = Vec::new();
+    // The kind of separator after each group but the last.
+    let mut joins: Vec<Separator> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -166,6 +168,7 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
         }
         // A run of groups starts here (the byte before is no digit).
         groups.clear();
+        joins.clear();
         let mut digits = 0;
         loop {
             let start = i;
@@ -175,19 +178,23 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             groups.push(start..i);
             digits += i - start;
             match separator_len(bytes, i) {
-                Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => i += len,
+                Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => {
+                    joins.push(Separator::of(&bytes[i..i + len]));
+                    i += len;
+                }
                 _ => break,
             }
             // A long run is read as it goes: the groups no card that starts
             // later can reach are let go, so only a few are kept.
             if groups.len() >= RUN_CHUNK {
                 let starts = groups.len() - (MAX_CARD_GROUPS - 1);
-                card_windows(bytes, &groups, starts, &mut spans);
+                card_windows(bytes, &groups, &joins, starts, &mut spans);
                 groups.drain(..starts);
+                joins.drain(..starts);
             }
         }
         if digits >= 13 {
-            card_windows(bytes, &groups, groups.len(), &mut spans);
+            card_windows(bytes, &groups, &joins, groups.len(), &mut spans);
         }
     }
     dotted_cards(bytes, &mut spans);
@@ -298,18 +305,21 @@ const MAX_CARD_GROUPS: usize = 5;
 const RUN_CHUNK: usize = 64;
 
 /// Adds the span of each card number that starts in the first `starts` of
-/// a run of `groups` to `spans`, joining overlapping ones: from each group
-/// that starts as a card does, the group alone if it has 13 to 19 digits,
-/// the groups after it in a card's layout ([`CARD_LAYOUTS`]), or two to five
-/// groups of at least 4 digits, as [`card_spans`] says. Each start reads at
-/// most five groups, so a long run of groups costs no more than its length.
-fn card_windows(bytes: &[u8], groups: &[Range<usize>], starts: usize, spans: &mut Vec<Range<usize>>) {
+/// a run of `groups`, joined as `joins` says, to `spans`, joining
+/// overlapping ones: from each group that starts as a card does, the group
+/// alone if it has 13 to 19 digits, the groups after it in a card's layout
+/// ([`CARD_LAYOUTS`]), or two to five groups of at least 4 digits, as
+/// [`card_spans`] says. Each start reads at most five groups, so a long run
+/// of groups costs no more than its length.
+fn card_windows(
+    bytes: &[u8],
+    groups: &[Range<usize>],
+    joins: &[Separator],
+    starts: usize,
+    spans: &mut Vec<Range<usize>>,
+) {
     let mut add = |span: Range<usize>| add_span(spans, span);
-    let separator_after = |at: usize| {
-        groups
-            .get(at + 1)
-            .map(|next| Separator::of(&bytes[groups[at].end..next.start]))
-    };
+    let separator_after = |at: usize| joins.get(at).copied();
     for (first, group) in groups.iter().enumerate().take(starts) {
         if !starts_as_card(&bytes[group.start..]) {
             continue;
