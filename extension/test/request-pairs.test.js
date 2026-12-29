@@ -3,15 +3,16 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DEBUGGER, EARLY, HOLD_MS, RequestPairs, TWIN_MS } from '../src/request-pairs.js';
+import { DEBUGGER, EARLY, HOLD_MS, RequestPairs, TWIN_MS, VERDICT_MS } from '../src/request-pairs.js';
 import { FakeClock } from './fake-clock.js';
 
 /** A record's events of one request: its start (a hop of it with `redirect`), and its end. */
-const start = (id, url, { method = 'GET', redirect = false, time = 0 } = {}) => ({
+const start = (id, url, { method = 'GET', redirect = false, wall = null, t = undefined } = {}) => ({
   type: 'cdp',
   method: 'Network.requestWillBeSent',
-  // Each record's own clock, which pairing never reads: skewed on purpose.
-  params: { requestId: id, request: { url, method }, wallTime: time, timestamp: time, ...(redirect ? { redirectResponse: { status: 302 } } : {}) },
+  ...(t === undefined ? {} : { t }),
+  // The record's own time of the request, in seconds, when it says one.
+  params: { requestId: id, request: { url, method }, ...(wall === null ? {} : { wallTime: wall / 1000 }), ...(redirect ? { redirectResponse: { status: 302 } } : {}) },
 });
 const end = (id) => ({ type: 'cdp', method: 'Network.loadingFinished', params: { requestId: id } });
 
@@ -25,9 +26,9 @@ function setup() {
 
 test('twins are one request, kept as the debugger saw it; their later events go with the one kept', () => {
   const { clock, pairs, sent, starts } = setup();
-  pairs.add(EARLY, start('w1', 'https://a.test/x', { time: 9e12 }));
+  pairs.add(EARLY, start('w1', 'https://a.test/x', { wall: 5000 }));
   clock.advance(30);
-  pairs.add(DEBUGGER, start('d1', 'https://a.test/x', { time: 1 }));
+  pairs.add(DEBUGGER, start('d1', 'https://a.test/x', { wall: 5020 }));
   pairs.add(EARLY, end('w1'));
   pairs.add(DEBUGGER, end('d1'));
   clock.advance(HOLD_MS * 2);
@@ -149,4 +150,104 @@ test("a hop only the early log saw, still waiting when its next hop pairs with t
   pairs.add(EARLY, start('w1', 'https://a.test/c?hop=2', { redirect: true }));
   clock.advance(HOLD_MS * 2);
   assert.deepEqual(starts(), ['w1 https://a.test/c?hop=0', 'w1 https://a.test/c?hop=1', 'w1 https://a.test/c?hop=2']);
+});
+
+test('an early-only request and a debugger-only one to the same URL, 300 ms or 1200 ms apart, are two requests', () => {
+  for (const gap of [300, 1200]) {
+    const { clock, pairs, starts } = setup();
+    // Each says when it began: far enough apart to be two.
+    pairs.add(EARLY, start('w1', 'https://a.test/x', { wall: clock.time }));
+    clock.advance(gap);
+    pairs.add(DEBUGGER, start('d1', 'https://a.test/x', { wall: clock.time }));
+    clock.advance(HOLD_MS * 2);
+    assert.equal(starts().length, 2, `${gap} ms`);
+  }
+});
+
+test("a request the early log saw before the tab joined is no twin of a debugger's start that came later", () => {
+  const { clock, pairs, starts } = setup();
+  // Held until the tab joined, sent as it did: when it came was before.
+  pairs.add(EARLY, start('w1', 'https://a.test/x', { t: clock.time - 200 }), true);
+  clock.advance(300);
+  // No time of its own: a memory-cache hit or a service worker's answer, which webRequest never sees.
+  pairs.add(DEBUGGER, start('d1', 'https://a.test/x'));
+  clock.advance(HOLD_MS * 2);
+  assert.equal(starts().length, 2);
+});
+
+test('a copy set aside is sent after all when the debugger says a service worker or its memory cache answered', () => {
+  for (const verdict of [
+    { type: 'cdp', method: 'Network.responseReceived', params: { requestId: 'd1', response: { status: 200, fromServiceWorker: true } } },
+    { type: 'cdp', method: 'Network.requestServedFromCache', params: { requestId: 'd1' } },
+  ]) {
+    const { clock, pairs, starts } = setup();
+    pairs.add(EARLY, start('w1', 'https://a.test/x'));
+    pairs.add(DEBUGGER, start('d1', 'https://a.test/x'));
+    assert.deepEqual(starts(), ['d1 https://a.test/x']);
+    pairs.add(EARLY, end('w1'));
+    pairs.add(DEBUGGER, verdict);
+    assert.deepEqual(starts(), ['d1 https://a.test/x', 'w1 https://a.test/x'], verdict.method);
+    clock.advance(VERDICT_MS);
+  }
+});
+
+test('a copy set aside is dropped at its twin\'s ordinary answer, its later events too, and its tombstone outlives the map', () => {
+  const { clock, pairs, sent, starts } = setup();
+  pairs.add(EARLY, start('w1', 'https://a.test/x'));
+  pairs.add(DEBUGGER, start('d1', 'https://a.test/x'));
+  pairs.add(DEBUGGER, { type: 'cdp', method: 'Network.responseReceived', params: { requestId: 'd1', response: { status: 200 } } });
+  pairs.add(DEBUGGER, end('d1'));
+  pairs.add(EARLY, end('w1'));
+  clock.advance(VERDICT_MS);
+  assert.deepEqual(starts(), ['d1 https://a.test/x']);
+  assert.equal(sent.filter((m) => m.params.requestId === 'w1').length, 0);
+  assert.equal(pairs.requests.size, 0, 'both forgotten once done');
+  pairs.finish();
+  pairs.add(EARLY, { type: 'cdp', method: 'Network.dataReceived', params: { requestId: 'w1' } });
+  assert.equal(sent.filter((m) => m.params.requestId === 'w1').length, 0);
+});
+
+test('a copy that sent part of its request already is never dropped: two such copies are both kept', () => {
+  const { clock, pairs, starts } = setup();
+  pairs.add(EARLY, start('w1', 'https://a.test/c?hop=0'));
+  pairs.add(DEBUGGER, start('d1', 'https://a.test/z'));
+  clock.advance(HOLD_MS);
+  // Each sent a hop of its own; their next hops look alike.
+  pairs.add(EARLY, start('w1', 'https://a.test/c?hop=1', { redirect: true }));
+  pairs.add(DEBUGGER, start('d1', 'https://a.test/c?hop=1', { redirect: true }));
+  clock.advance(HOLD_MS);
+  assert.equal(starts().filter((s) => s.endsWith('hop=1')).length, 2);
+});
+
+test('a record lagging 1.6 s behind the other still pairs its copies: their own times agree', () => {
+  for (const [first, second] of [
+    [EARLY, DEBUGGER],
+    [DEBUGGER, EARLY],
+  ]) {
+    const { clock, pairs, starts } = setup();
+    const began = clock.time;
+    pairs.add(first, start(`${first[0]}1`, 'https://a.test/x', { wall: began }));
+    clock.advance(1600);
+    pairs.add(second, start(`${second[0]}1`, 'https://a.test/x', { wall: began + 5 }));
+    pairs.add(DEBUGGER, end('d1'));
+    clock.advance(VERDICT_MS);
+    assert.equal(starts().length, 1, `${first} first`);
+  }
+});
+
+test('polling one URL with one record far behind keeps each poll once', () => {
+  const { clock, pairs, starts } = setup();
+  const began = clock.time;
+  const events = [];
+  for (let i = 0; i < 20; i += 1) {
+    events.push([i * 300 + 1100, EARLY, start(`w${i}`, 'https://a.test/p', { wall: began + i * 300 })]);
+    events.push([i * 300, DEBUGGER, start(`d${i}`, 'https://a.test/p', { wall: began + i * 300 + 3 })]);
+  }
+  events.sort((a, b) => a[0] - b[0]);
+  for (const [at, record, message] of events) {
+    clock.advance(began + at - clock.time);
+    pairs.add(record, message);
+  }
+  clock.advance(VERDICT_MS);
+  assert.equal(starts().length, 20);
 });

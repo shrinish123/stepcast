@@ -320,9 +320,9 @@ pub enum FromExtension {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opener: Option<u32>,
-        /// Requests it made before it joined that the extension left out,
-        /// past what it holds for a tab (MAX_EARLY_EVENTS in
-        /// extension/src/recorder.js); left out when none.
+        /// Network events (requests and their answers) of before it joined
+        /// that the extension left out, past what it holds for a tab
+        /// (MAX_EARLY_EVENTS in extension/src/recorder.js); left out when none.
         #[serde(default, skip_serializing_if = "is_zero")]
         missed: u32,
     },

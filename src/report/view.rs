@@ -23,6 +23,9 @@ use std::sync::LazyLock;
 /// `stepcast stop --title` take.
 const MAX_TITLE: usize = 200;
 const MAX_HEADER_URL: usize = 300;
+/// What the requests of a tab opened during a recording lack until it
+/// joined: they come from Chrome's webRequest, which does not see them all.
+const BEFORE_JOINING: &str = "Requests of a tab from before it joined come from Chrome's webRequest, which misses those a service worker or the memory cache answered, and CORS preflights.";
 /// Events of a followed tab's requests the extension holds before it joins
 /// (MAX_EARLY_EVENTS in extension/src/recorder.js).
 const MAX_EARLY_EVENTS: usize = 500;
@@ -869,9 +872,9 @@ fn notices(rec: &Recording) -> Vec<String> {
         ));
     }
     for tab in rec.tabs.iter().filter(|tab| tab.missed > 0) {
-        let requests = if tab.missed == 1 { "request" } else { "requests" };
+        let events = if tab.missed == 1 { "event" } else { "events" };
         notices.push(format!(
-            "Tab {}: {} {requests} it made as it opened, before it joined the recording, were not recorded, past the {} held for a tab.",
+            "Tab {}: {} network {events} (requests and their answers) from before it joined the recording were not recorded, past the {} held for a tab.",
             tab.number,
             count(tab.missed as usize),
             MAX_EARLY_EVENTS
@@ -1318,6 +1321,12 @@ fn tab_info(rec: &Recording, mut groups: Vec<super::info::InfoGroup>) -> Vec<sup
                 code: false,
             })
         })
+        .chain(std::iter::once(super::info::InfoRow {
+            label: "Before joining",
+            value: BEFORE_JOINING.to_string(),
+            detail: None,
+            code: false,
+        }))
         .collect();
     let at = groups.len().min(1);
     groups.insert(

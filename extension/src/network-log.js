@@ -215,6 +215,8 @@ export function requestWillBeSent(details, requestHeaders, redirect, body = null
   if (details.frameId === 0 && details.type === 'main_frame') params.documentURL = details.url;
   if (typeof details.initiator === 'string') params.initiator = { type: 'other', url: details.initiator };
   if (redirect) params.redirectResponse = response(redirect);
+  // When the request began, in seconds, as the debugger's wallTime says it.
+  if (Number.isFinite(details.timeStamp)) params.wallTime = details.timeStamp / 1000;
   return params;
 }
 

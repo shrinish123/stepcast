@@ -191,7 +191,7 @@ pub struct Tab {
     pub final_url: Option<String>,
     /// What `meta.json` says of its page replay, when it has one.
     pub replay: Option<ReplayMeta>,
-    /// Requests it made before it joined that the extension left out.
+    /// Network events of before it joined that the extension left out.
     pub missed: u32,
 }
 

@@ -425,6 +425,10 @@ function tagged(params, child) {
  * follows only its own to their end.
  */
 const EARLY_GRACE_MS = 3000;
+/** Times a tab its tabs opened is tried before it is said not recorded, while it stays open. */
+const JOIN_ATTEMPTS = 3;
+/** How long a tab that could not join yet is given to load a page before it is tried again. */
+const JOIN_RETRY_MS = 3000;
 /** How long the requests of a tab that went before it could join are still taken: what it sent as it closed. */
 const EARLY_LAST_MS = 1000;
 /** How long a followed tab's two records are paired at most, however long its early log's own requests take. */
@@ -718,6 +722,8 @@ export const MAX_TABS = 16;
 export const TABS_FULL = `the recording follows ${MAX_TABS} tabs at most`;
 /** Why one did not join as it closed, or could not be recorded, first. */
 export const TAB_GONE = 'closed, or could not be recorded, before joining';
+/** Why a tab its tabs opened that stays open was not recorded, before Chrome's own error. */
+export const CANNOT_JOIN = 'it could not be recorded';
 
 /**
  * The tabs of one recording: the first tab's Session (`lead`), whose ID the
@@ -959,6 +965,7 @@ export class Recorder {
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
       childResume: timeouts.childResumeTimeoutMs ?? CHILD_RESUME_TIMEOUT_MS,
       earlyLast: timeouts.earlyLastMs ?? EARLY_LAST_MS,
+      joinRetry: timeouts.joinRetryMs ?? JOIN_RETRY_MS,
       /** How long a followed tab's request waits for its twin (see src/request-pairs.js); a test's is short. */
       pairHold: timeouts.pairHoldMs ?? HOLD_MS,
     };
@@ -1222,7 +1229,8 @@ export class Recorder {
         if (this.isCurrent(session)) this.postEarly(session, messages.cdp(session.id, t, method, params));
       } else if (early.events.length < MAX_EARLY_EVENTS) {
         early.events.push([t, method, params]);
-      } else if (method === 'Network.requestWillBeSent') {
+      } else {
+        // Every event left out, a response too: the report says how many.
         early.missed += 1;
       }
     });
@@ -1318,13 +1326,14 @@ export class Recorder {
   flushEarly(session) {
     const early = session.early;
     if (!early) return;
-    for (const [t, method, params] of early.events.splice(0)) this.postEarly(session, messages.cdp(session.id, t, method, params));
+    // Each as of when it came, and marked as before the tab joined (see src/request-pairs.js).
+    for (const [t, method, params] of early.events.splice(0)) this.postEarly(session, messages.cdp(session.id, t, method, params), true);
   }
 
   /** Sends a message of a followed tab's early log: paired with the debugger's while both record (see src/request-pairs.js). */
-  postEarly(session, message) {
+  postEarly(session, message, before = false) {
     if (session.pairs?.active) {
-      if (session.announced && this.hostKnows(session)) session.pairs.add(EARLY, message);
+      if (session.announced && this.hostKnows(session)) session.pairs.add(EARLY, message, before);
       return;
     }
     this.post(session, message);
@@ -1335,16 +1344,16 @@ export class Recorder {
    * having made requests (`early`): it joins and leaves at once, with them,
    * so they are kept as its own and the report says it closed.
    */
-  cameAndWent(recording, opener, early) {
+  cameAndWent(recording, opener, early, reason = TAB_GONE) {
     const { lead } = recording;
     recording.numbered += 1;
     const number = recording.numbered;
     const id = scopedSession(recording.id, number);
     const t = Date.now();
     if (!this.hostKnows(lead)) return;
-    this.host.send(messages.tabOpen(recording.id, early.events[0]?.[0] ?? t, number, { url: early.url, title: '' }, opener));
+    this.host.send(messages.tabOpen(recording.id, early.events[0]?.[0] ?? t, number, { url: early.url, title: '' }, opener, early.missed));
     for (const [at, method, params] of early.events.splice(0)) this.post(lead, messages.cdp(id, at, method, params));
-    this.host.send(messages.tabClose(recording.id, t, number, TAB_GONE));
+    this.host.send(messages.tabClose(recording.id, t, number, reason));
   }
 
   /** Tells the host that a tab `recording`'s tabs opened, to go to `url`, was not recorded, and why. */
@@ -1384,11 +1393,31 @@ export class Recorder {
    * `opener`, with the requests `early` took. Never rejects: a tab that
    * cannot join is said not recorded.
    */
-  async joinTab(recording, tabId, opener, early = null) {
+  async joinTab(recording, tabId, opener, early = null, attempt = 1) {
     try {
       const tab = await chrome.tabs.get(tabId);
       await this.start(tab, null, { join: { recording, opener, early } });
     } catch (error) {
+      // Still open: it failed on its way to its first page (about:blank
+      // cannot be scripted, a refused debugger then finds nothing to record
+      // without it). Tried again once it has a page, its early log taking
+      // its requests meanwhile.
+      if (error?.message !== TABS_FULL && this.recordingGoesOn(recording) && (await tabExists(tabId))) {
+        if (attempt < JOIN_ATTEMPTS) {
+          await this.pageOf(tabId);
+          if (this.recordingGoesOn(recording) && !this.busy(tabId)) {
+            await this.joinTab(recording, tabId, opener, early, attempt + 1);
+            return;
+          }
+        }
+        // It stays open, but could not be recorded: its requests so far are kept, and why it was not is said.
+        if (early) this.dropEarly(tabId, early);
+        if (!this.recordingGoesOn(recording)) return;
+        const why = `${CANNOT_JOIN} (${messages.errorText(error)})`;
+        if (early?.events.length > 0 && !recording.full) this.cameAndWent(recording, opener, early, why);
+        else this.tabSkipped(recording, early?.url ?? '', why);
+        return;
+      }
       // Closed already (a sign-in that closes at once), or a page that cannot be recorded (chrome://).
       // A request it made just before it went, whose events Chrome had not
       // all sent yet, is taken a moment longer; one it sends as it closes
@@ -1404,6 +1433,23 @@ export class Recorder {
       // What it asked for before it went (a silent sign-in's POST) is kept, as a tab that came and went.
       else if (early?.events.length > 0 && !recording.full) this.cameAndWent(recording, opener, early);
       else this.tabSkipped(recording, early?.url ?? '', TAB_GONE);
+    }
+  }
+
+  /** Waits, JOIN_RETRY_MS at most, until tab `tabId` has left about:blank and loaded. Never rejects. */
+  async pageOf(tabId) {
+    const until = Date.now() + this.timeouts.joinRetry;
+    while (Date.now() < until) {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        const url = tab.url || tab.pendingUrl || '';
+        if (url && url !== 'about:blank' && tab.status === 'complete') return;
+      } catch {
+        return;
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, 100);
+      });
     }
   }
 

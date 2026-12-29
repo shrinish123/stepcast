@@ -4855,26 +4855,26 @@ test("a followed tab's requests seen by both its records are kept once, a redire
   fake.hidden.add(8);
   fake.attachGate = deferred();
   openFrom(7, 8);
-  // Each record's clock is its own, and skewed: pairing reads neither.
-  const chain = { tabId: 8, requestId: '501', url: 'https://app.test/chain?hop=0', method: 'GET', type: 'xmlhttprequest', frameId: 0, timeStamp: Date.now() + 5000 };
+  // Each record says when the request began: webRequest's timeStamp, the debugger's wallTime.
+  const chain = { tabId: 8, requestId: '501', url: 'https://app.test/chain?hop=0', method: 'GET', type: 'xmlhttprequest', frameId: 0, timeStamp: Date.now() };
   hop(chain, 'onBeforeRequest');
   hop(chain, 'onSendHeaders', { requestHeaders: [] });
   fake.attachGate.resolve();
   await until(() => host.sent.some((m) => m.session === `${id}:2` && m.params?.request?.url === 'https://app.test/chain?hop=0'));
-  // The redirect comes after it joined: both see the next hop; the debugger's late copy of the first hop comes too.
+  // The redirect comes after it joined: both see the next hop (the debugger's first hop, from before, was not sent).
   hop(chain, 'onBeforeRedirect', { statusCode: 302, redirectUrl: 'https://app.test/chain?hop=1', responseHeaders: [] });
   hop(chain, 'onBeforeRequest', { url: 'https://app.test/chain?hop=1' });
   hop(chain, 'onSendHeaders', { url: 'https://app.test/chain?hop=1', requestHeaders: [] });
   for (const listener of fake.events) {
-    listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D1', request: { url: 'https://app.test/chain?hop=0', method: 'GET' }, wallTime: 1, type: 'XHR' });
-    listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D1', request: { url: 'https://app.test/chain?hop=1', method: 'GET' }, redirectResponse: { status: 302 }, wallTime: 1, type: 'XHR' });
+    listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D1', request: { url: 'https://app.test/chain?hop=1', method: 'GET' }, redirectResponse: { status: 302 }, wallTime: chain.timeStamp / 1000, type: 'XHR' });
     listener({ tabId: 8 }, 'Network.loadingFinished', { requestId: 'D1' });
   }
   hop(chain, 'onCompleted', { url: 'https://app.test/chain?hop=1', statusCode: 200 });
   // One that started after it joined, seen by both: kept as the debugger saw it.
-  hop({ ...chain, requestId: '502', url: 'https://app.test/after' }, 'onBeforeRequest');
-  hop({ ...chain, requestId: '502', url: 'https://app.test/after' }, 'onSendHeaders', { requestHeaders: [] });
-  for (const listener of fake.events) listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D3', request: { url: 'https://app.test/after', method: 'GET' }, wallTime: 99999, type: 'XHR' });
+  const after = Date.now();
+  hop({ ...chain, requestId: '502', url: 'https://app.test/after', timeStamp: after }, 'onBeforeRequest');
+  hop({ ...chain, requestId: '502', url: 'https://app.test/after', timeStamp: after }, 'onSendHeaders', { requestHeaders: [] });
+  for (const listener of fake.events) listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D3', request: { url: 'https://app.test/after', method: 'GET' }, wallTime: after / 1000, type: 'XHR' });
   await new Promise((resolve) => setTimeout(resolve, 100));
   const starts = (url) => host.sent.filter((m) => m.session === `${id}:2` && m.method === 'Network.requestWillBeSent' && m.params?.request?.url === url);
   assert.deepEqual(starts('https://app.test/chain?hop=0').map((m) => m.params.requestId), ['webrequest-501']);
@@ -4954,4 +4954,43 @@ test('a popup that goes before it can join, having made requests, is kept as a t
   assert.deepEqual([open.tab, open.opener, close.tab], [2, 1, 2]);
   assert.ok(host.sent.some((m) => m.session === `${id}:2` && m.params?.request?.url === 'https://auth.test/silent'));
   assert.equal(host.sent.some((m) => m.type === 'tab-skipped'), false);
+});
+
+test('a followed tab that cannot be recorded yet on its way to its first page, and stays open, is tried again and joins', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { joinRetryMs: 50 });
+  await recorder.start(tab(7), null, { follow: true });
+  const id = host.sent[0].session;
+  // The debugger is refused (another extension's frame), and about:blank cannot be scripted, once.
+  fake.attachError = new Error(REFUSED);
+  let refusals = 1;
+  fake.scriptGate = async (injection) => {
+    if (injection.target.tabId === 8 && injection.func && refusals > 0) {
+      refusals -= 1;
+      throw new Error('Cannot access contents of url "about:blank".');
+    }
+  };
+  openFrom(7, 8);
+  await until(() => recorder.tabOf(8)?.number === 2);
+  assert.equal(host.sent.some((m) => m.type === 'tab-close' || m.type === 'tab-skipped'), false);
+  assert.equal(recorder.isDebuggerFree(8), true);
+  assert.ok(host.sent.some((m) => m.type === 'tab-open' && m.session === id && m.tab === 2));
+});
+
+test('a followed tab that stays open but can never be recorded keeps its requests, and says why', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { joinRetryMs: 20, earlyLastMs: 10 });
+  await recorder.start(tab(7), null, { follow: true });
+  fake.attachError = new Error(REFUSED);
+  fake.scriptGate = async (injection) => {
+    if (injection.target.tabId === 8 && injection.func) throw new Error('Cannot access a chrome:// URL');
+  };
+  openFrom(7, 8);
+  const post = { tabId: 8, requestId: '801', url: 'https://auth.test/x', method: 'POST', type: 'xmlhttprequest', frameId: 0, timeStamp: Date.now() };
+  webRequest('onBeforeRequest', post);
+  webRequest('onSendHeaders', { ...post, requestHeaders: [] });
+  await until(() => host.sent.some((m) => m.type === 'tab-close'));
+  const close = host.sent.find((m) => m.type === 'tab-close');
+  assert.match(close.reason, /^it could not be recorded \(/);
+  assert.ok(host.sent.some((m) => m.params?.request?.url === 'https://auth.test/x'));
 });
