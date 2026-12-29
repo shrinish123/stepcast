@@ -2216,11 +2216,6 @@ export class Recorder {
       this.onChildChanged(session, params?.targetInfo);
       return;
     }
-    // The stylesheets of the page, told of while sheetText reads one.
-    if (method === 'CSS.styleSheetAdded') {
-      if (!source.sessionId) session.sheetHeaders?.push(params?.header);
-      return;
-    }
     if (typeof source.sessionId === 'string') {
       this.onChildEvent(session, source.sessionId, method, params);
       return;
@@ -2920,10 +2915,9 @@ export class Recorder {
    * `tabId`'s frame `frameId` asked for: the body of a response the page
    * received while the debugger was attached (Network.getResponseBody,
    * which makes no request; see src/replay-assets.js). A stylesheet the
-   * debugger has no response for is read as Chrome parsed it when it was
-   * loaded before the debugger was attached (sheetText), and fetched again,
-   * without cookies, without the debugger (fetchStylesheet); nothing else
-   * is ever fetched, and the images and fonts the page loaded
+   * debugger has no response for (loaded before it was attached, or
+   * without it) is fetched again, without cookies (fetchStylesheet);
+   * nothing else is ever fetched, and the images and fonts the page loaded
    * before the debugger was attached are not to be had. Answers `{off:
    * true}` to an image or font asked for while the debugger is not
    * attached, or once images and fonts have spent their part of the budget
@@ -2981,57 +2975,24 @@ export class Recorder {
 
   /**
    * A stylesheet the debugger has no response for (see replayAsset), as
-   * replayAsset answers: with the debugger, its text as Chrome parsed it
-   * (sheetText); without it, or when Chrome has no such sheet, fetched again
-   * without cookies. One sent already is read again only for its fonts and
-   * images, which only the debugger can read.
+   * replayAsset answers: fetched again from the service worker, without
+   * cookies (fetchStylesheet). (Chrome's own copy, CSS.getStyleSheetText,
+   * is not used: enabling the CSS domain makes Chrome load again, with the
+   * page's cookies, any of the document's stylesheets its cache does not
+   * hold.) One sent already is fetched again only for its fonts and images,
+   * which only the debugger can read.
    */
   async unseenStyle(session, url, wanted) {
     const again = session.assetUrls.has(url);
     if (again && session.debugger !== 'attached') return null;
     // One at a time, as the debugger's reads are.
-    const read = session.assetRead.then(async () => {
-      if (!wanted(session)) return null;
-      const text = session.debugger === 'attached' ? await this.sheetText(session, url) : null;
-      return text !== null ? { text, url } : fetchStylesheet(url);
-    });
+    const read = session.assetRead.then(() => (wanted(session) ? fetchStylesheet(url) : null));
     session.assetRead = read.catch(() => null);
     const found = await read;
     if (!found || !wanted(session)) return null;
     const asset = { text: absoluteCss(found.text, found.url) };
     if (again || session.assetUrls.has(found.url)) return { text: asset.text, again: true };
     return this.keepAsset(session, asset, [url, found.url], ASSET_BUDGET_UNITS);
-  }
-
-  /**
-   * The text of the top document's stylesheet loaded from `url`, as Chrome
-   * parsed it (CSS.getStyleSheetText), for one loaded before the debugger
-   * was attached; null when there is none, or it is larger than
-   * MAX_ASSET_BYTES. The CSS domain is enabled only for this, as it tells of
-   * every stylesheet of the page as it is enabled, and costs the page while
-   * it is on. Enabling it makes Chrome load again, once a document and
-   * with the page's cookies, any of the document's stylesheets its cache
-   * does not hold (served no-store; bench/replay-fidelity's fixture shows
-   * it); a cached one, as a CDN's are, is read with no request.
-   */
-  async sheetText(session, url) {
-    const { target } = session;
-    const send = (method, params) => chrome.debugger.sendCommand(target, method, params);
-    session.sheetHeaders = [];
-    try {
-      await send('DOM.enable');
-      await send('CSS.enable');
-      const header = session.sheetHeaders.find((h) => h?.sourceURL === url && !h.isInline && h.origin === 'regular');
-      if (!header || header.length > MAX_ASSET_BYTES) return null;
-      const { text } = (await send('CSS.getStyleSheetText', { styleSheetId: header.styleSheetId })) ?? {};
-      return typeof text === 'string' && text.length > 0 && text.length <= MAX_ASSET_BYTES ? text : null;
-    } catch {
-      return null;
-    } finally {
-      session.sheetHeaders = null;
-      await send('CSS.disable').catch(() => {});
-      await send('DOM.disable').catch(() => {});
-    }
   }
 
   /**

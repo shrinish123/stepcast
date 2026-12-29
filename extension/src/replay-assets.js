@@ -9,13 +9,14 @@
 // stylesheets again, from the network, with cookies.)
 //
 // A stylesheet another origin's rules made unreadable (a CDN's, as on most
-// large sites) the debugger has no response for, as the replay is unstyled
-// without it: one loaded before the debugger was attached is read as Chrome
-// parsed it (CSS.getStyleSheetText, in src/recorder.js); without the
-// debugger it is the one exception, which the worker asks for again
-// (fetchStylesheet):
-// a GET of the address the page loaded it from, with no cookies, no
-// referrer and the browser's cache first, read up to MAX_ASSET_BYTES.
+// large sites) the debugger has no response for (loaded before it was
+// attached, or without it) is the one exception, as the replay is unstyled
+// without it: the worker asks for it again (fetchStylesheet): a GET of the
+// address the page loaded it from, with no cookies, no referrer and the
+// browser's cache first, read up to MAX_ASSET_BYTES. Chrome's own copy
+// (CSS.getStyleSheetText) is not used: enabling the CSS domain makes Chrome
+// load again, from the page and with its cookies, any of the document's
+// stylesheets its cache does not hold (bench/replay-fidelity shows it).
 // Nothing else is ever fetched: images and fonts come only from the
 // debugger's responses, so without it the replay has none.
 //

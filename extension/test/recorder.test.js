@@ -985,31 +985,23 @@ test('a stylesheet the debugger has no response for is fetched again without coo
   }
 });
 
-test('with the debugger, a stylesheet loaded before it was attached is read as Chrome parsed it, with no request', async () => {
+test('a no-store stylesheet loaded before the debugger was attached is fetched without cookies, and Chrome is never made to load it again', async () => {
   const realFetch = globalThis.fetch;
   const requests = [];
-  globalThis.fetch = cdn({ 'https://cdn.test/early.css': { body: 'fetched{}' } }, requests);
+  globalThis.fetch = cdn({ 'https://cdn.test/no-store.css': { body: '.n{top:0}' } }, requests);
   try {
     const recorder = new Recorder(fakeHost());
     await recorder.start(tab());
-    fake.chrome.debugger.sendCommand = async (target, method, params) => {
-      fake.calls.push([method, params]);
-      if (method === 'CSS.enable') {
-        // Chrome tells of every stylesheet of the page as the domain is enabled.
-        deliver('CSS.styleSheetAdded', { header: { styleSheetId: 's1', sourceURL: 'https://cdn.test/inline', isInline: true, origin: 'regular', length: 3 } });
-        deliver('CSS.styleSheetAdded', { header: { styleSheetId: 's2', sourceURL: 'https://cdn.test/early.css', isInline: false, origin: 'regular', length: 9 } });
-      }
-      if (method === 'CSS.getStyleSheetText') return { text: params.styleSheetId === 's2' ? '.e{top:0}' : 'no' };
-      return {};
-    };
-    const answer = await recorder.replayAsset(7, 0, { url: 'https://cdn.test/early.css', kind: 'style' });
-    assert.deepEqual(answer, { token: 1, text: '.e{top:0}' });
-    assert.equal(requests.length, 0, 'nothing fetched');
-    const methods = fake.calls.map(([method]) => method).filter((method) => /^(CSS|DOM)\./.test(method));
-    assert.deepEqual(methods, ['DOM.enable', 'CSS.enable', 'CSS.getStyleSheetText', 'CSS.disable', 'DOM.disable'], 'the CSS domain is on only while it reads');
-    // Chrome has no such sheet: fetched again.
-    assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/other.css', kind: 'style' }), null);
+    fake.chrome.debugger.sendCommand = bodies({});
+    assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/no-store.css', kind: 'style' }), { token: 1, text: '.n{top:0}' });
+    // The one request: the worker's, with no cookies and no referrer.
     assert.equal(requests.length, 1);
+    assert.equal(requests[0][1].credentials, 'omit');
+    assert.equal(requests[0][1].referrerPolicy, 'no-referrer');
+    // Not the page's: enabling the CSS domain (or reading the page's
+    // resources) would make Chrome load a no-store sheet again, with cookies.
+    const commands = fake.calls.map(([method]) => method);
+    assert.equal(commands.some((method) => /^(CSS|DOM)\.|^Page\.getResource/.test(method)), false, commands.join());
     await recorder.stopAll();
   } finally {
     globalThis.fetch = realFetch;
