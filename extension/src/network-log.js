@@ -48,6 +48,56 @@ const EVENTS = [
 
 /** Requests followed at once; past this a new request is not recorded, so a page cannot grow the map without end. */
 export const MAX_OPEN_REQUESTS = 5000;
+/** How long a request the debugger saw start is waited for (see NetworkLog.adopt). */
+export const ADOPT_MS = 30_000;
+/** How far apart the debugger's start of a request and its resource timing's may be. */
+const ADOPTED_START_MS = 2000;
+/** How far apart chrome.webRequest's end of a request and its resource timing's may be. */
+const TOLD_END_MS = 250;
+/** Ends of handed-over requests chrome.webRequest told of, kept to tell their resource timing from the others'. */
+const MAX_TOLD_ENDS = 200;
+/** How far either side of the cut-off a request's resource timing may say it started or ended, as clocks go. */
+const CUT_SLACK_MS = 50;
+
+/**
+ * The request in `adopted` (see NetworkLog.adopt) that ended as `end`
+ * says (`{url, start}`, from the page's resource timing), taken off the
+ * list, or null: one with the same address that started before it was
+ * handed over and ended after (a request the page makes again after the
+ * cut-off is another, and so is one that ended before it), the closest in
+ * time to when the debugger saw it start, within ADOPTED_START_MS.
+ */
+export function takeEnded(adopted, end, ended = []) {
+  const url = withoutFragment(end?.url);
+  if (!Number.isFinite(end?.start)) return null;
+  // The end of one chrome.webRequest has told of already is that one's.
+  const told = ended.findIndex((seen) => seen.url === url && Math.abs(seen.at - end.end) <= TOLD_END_MS);
+  if (told !== -1) {
+    ended.splice(told, 1);
+    return null;
+  }
+  const candidates = [];
+  for (let i = 0; i < adopted.length; i += 1) {
+    const request = adopted[i];
+    if (request.url !== url || !Number.isFinite(request.t) || end.start > request.cutAt + CUT_SLACK_MS) continue;
+    // In flight at the cut-off, it ended after it: an identical request
+    // that ended well before (the debugger told of its end) is another.
+    if (!Number.isFinite(end.end) || end.end < request.cutAt - CUT_SLACK_MS) continue;
+    const apart = Math.abs(request.t - end.start);
+    if (apart <= ADOPTED_START_MS) candidates.push({ i, apart, t: request.t });
+  }
+  if (candidates.length === 0) return null;
+  // Of those as close in time as the closest, the oldest (identical
+  // requests Chrome's cache lets through one at a time end in the order
+  // they were made); ends are taken oldest first too.
+  const closest = Math.min(...candidates.map((candidate) => candidate.apart));
+  const near = candidates.filter((candidate) => candidate.apart <= closest + CUT_SLACK_MS);
+  const best = near.reduce((a, b) => (b.t < a.t ? b : a));
+  const [request] = adopted.splice(best.i, 1);
+  // Started together, any of them could be this one: it is ended, but
+  // with nothing of the response that may be another's (`unsure`).
+  return near.length > 1 ? { ...request, unsure: true } : request;
+}
 
 /** chrome.webRequest resource types, as the debugger names them. */
 const RESOURCE_TYPES = {
@@ -123,6 +173,8 @@ export function headerObject(list) {
 }
 
 const requestId = (details) => `webrequest-${details.requestId}`;
+/** `params` under the debugger's request ID, for a request it saw start. */
+const as = (request, params) => (request.id === null ? params : { ...params, requestId: request.id });
 
 function contentType(headers) {
   const name = Object.keys(headers).find((key) => key.toLowerCase() === 'content-type');
@@ -234,9 +286,11 @@ export function loadingFailed(details) {
  * bytes are not kept).
  */
 class Followed {
-  constructor(details) {
+  constructor(details, id = null) {
     this.announced = false;
     this.redirect = null;
+    /** The debugger's request ID, for one it saw start (see NetworkLog.adopt). */
+    this.id = id;
     this.hop(details);
   }
 
@@ -272,6 +326,48 @@ export class NetworkLog {
     this.listeners = [];
     /** The address of the last document the tab requested for its top frame, until a page change takes it. */
     this.documentUrl = null;
+    /** Requests the debugger saw start and not end, waited for by URL and method (see adopt): {requestId, url, method, until}. */
+    this.adopted = [];
+    this.adoptTimer = null;
+    /** When chrome.webRequest saw handed-over requests end: {url, at} (see takeEnded). */
+    this.toldEnds = [];
+  }
+
+  /**
+   * Follows to their end requests the debugger saw start before it was cut
+   * off, `{requestId, url, method}` each, oldest first: chrome.webRequest's
+   * next event of a request it was not following, with the same URL and
+   * method, is taken for the first of them, and its end is sent under the
+   * debugger's request ID. Those not seen within ADOPT_MS are let go.
+   */
+  adopt(requests) {
+    const cutAt = Date.now();
+    const until = cutAt + ADOPT_MS;
+    for (const request of requests) {
+      if (this.adopted.length >= MAX_OPEN_REQUESTS) break;
+      this.adopted.push({ ...request, url: withoutFragment(request.url), cutAt, until });
+    }
+  }
+
+  /** The request the debugger saw start that ended as `end` says, taken off the list (see takeEnded), or null. */
+  takeEnded(end) {
+    const request = takeEnded(this.adopted, end, this.toldEnds);
+    // The caller sends its end now; nothing else may be left to listen for.
+    if (request) queueMicrotask(() => this.stopIfDone());
+    return request;
+  }
+
+  /** The request the debugger saw start that `details` is an event of, taken off the list, or null. */
+  takeAdopted(details) {
+    const now = Date.now();
+    this.adopted = this.adopted.filter((request) => request.until > now);
+    const url = withoutFragment(details.url);
+    const matching = this.adopted.filter((request) => request.url === url && request.method === details.method);
+    // Identical requests in flight at once cannot be told apart by their
+    // address: none is guessed at. The resource timing ends them (see
+    // takeEnded), by when each started.
+    if (matching.length !== 1) return null;
+    return this.adopted.splice(this.adopted.indexOf(matching[0]), 1)[0];
   }
 
   /** Notes that the tab requested `url` for its top frame before this log began (the debugger saw it). */
@@ -320,13 +416,26 @@ export class NetworkLog {
    */
   stopNew() {
     this.taking = false;
-    if (this.requests.size === 0) this.stop();
+    // The debugger, back, sends the ends of the requests it saw start that
+    // are still in flight, under the same IDs: they are its again. Those
+    // not seen yet are returned, for the page's resource timing to end
+    // those that ended meanwhile (see Recorder.endFromTiming).
+    const left = this.adopted;
+    this.adopted = [];
+    clearTimeout(this.adoptTimer);
+    this.adoptTimer = null;
+    for (const [id, request] of this.requests) if (request.id !== null) this.requests.delete(id);
+    this.stopIfDone();
+    return left;
   }
 
   /** Stops listening, dropping the requests in flight. */
   stop() {
     this.taking = false;
     this.requests.clear();
+    this.adopted = [];
+    clearTimeout(this.adoptTimer);
+    this.adoptTimer = null;
     for (const [name, listener] of this.listeners.splice(0)) {
       try {
         chrome.webRequest[name].removeListener(listener);
@@ -339,7 +448,7 @@ export class NetworkLog {
   on(name, details) {
     if (details?.tabId !== this.tabId) return;
     const id = String(details.requestId);
-    const request = this.requests.get(id);
+    let request = this.requests.get(id);
     // A page Chrome prerenders (speculation rules) is not the tab's page until it is shown.
     if (details.documentLifecycle === 'prerender') return;
     if (name === 'onBeforeRequest') {
@@ -347,8 +456,8 @@ export class NetworkLog {
       if (isNoise(details.url, details.initiator)) {
         // A redirect to noise: the hop before it ends with its redirect.
         if (request) {
-          if (request.redirect) this.emit('Network.responseReceived', responseReceived(request.redirect));
-          this.emit('Network.loadingFinished', { requestId: requestId(details) });
+          if (request.redirect) this.emit('Network.responseReceived', as(request, responseReceived(request.redirect)));
+          this.emit('Network.loadingFinished', as(request, { requestId: requestId(details) }));
           this.end(id, request);
         }
         return;
@@ -362,7 +471,14 @@ export class NetworkLog {
       this.requests.set(id, new Followed(details));
       return;
     }
-    if (!request) return;
+    if (!request) {
+      const adopted = this.adopted.length > 0 ? this.takeAdopted(details) : null;
+      if (!adopted) return;
+      // Announced already, by the debugger.
+      request = new Followed(details, adopted.requestId);
+      request.announced = true;
+      this.requests.set(id, request);
+    }
     switch (name) {
       case 'onSendHeaders':
         this.announce(request, details.requestHeaders);
@@ -373,16 +489,16 @@ export class NetworkLog {
         break;
       case 'onResponseStarted':
         this.announce(request);
-        this.emit('Network.responseReceived', responseReceived(details));
+        this.emit('Network.responseReceived', as(request, responseReceived(details)));
         break;
       case 'onCompleted':
         this.announce(request);
-        this.emit('Network.loadingFinished', { requestId: requestId(details) });
+        this.emit('Network.loadingFinished', as(request, { requestId: requestId(details) }));
         this.end(id, request);
         break;
       case 'onErrorOccurred':
         this.announce(request);
-        this.emit('Network.loadingFailed', loadingFailed(details));
+        this.emit('Network.loadingFailed', as(request, loadingFailed(details)));
         this.end(id, request);
         break;
     }
@@ -393,7 +509,7 @@ export class NetworkLog {
     if (request.announced) return;
     request.announced = true;
     const { details } = request;
-    this.emit('Network.requestWillBeSent', requestWillBeSent(details, headers, request.redirect, request.body), {
+    this.emit('Network.requestWillBeSent', as(request, requestWillBeSent(details, headers, request.redirect, request.body)), {
       top: details.frameId === 0,
       document: details.frameId === 0 && details.type === 'main_frame',
       // The origin of the frame a request is for: a frame's own document is
@@ -405,6 +521,15 @@ export class NetworkLog {
 
   end(id, request) {
     if (this.requests.get(id) === request) this.requests.delete(id);
-    if (!this.taking && this.requests.size === 0) this.stop();
+    if (request.id !== null) {
+      this.toldEnds.push({ url: withoutFragment(request.details.url), at: Date.now() });
+      if (this.toldEnds.length > MAX_TOLD_ENDS) this.toldEnds.shift();
+    }
+    this.stopIfDone();
+  }
+
+  /** Stops listening once it records no new requests and follows none, nor waits for one the debugger saw start. */
+  stopIfDone() {
+    if (!this.taking && this.requests.size === 0 && this.adopted.length === 0) this.stop();
   }
 }

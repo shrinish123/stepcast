@@ -789,7 +789,33 @@ impl Recording {
     pub fn console_omitted(&self) -> usize {
         self.totals.console - self.console.len()
     }
+
+    /// When the video started, after the recording did, if it started
+    /// [`VIDEO_LATE_MS`] or more after it; and whether it waited for Chrome's
+    /// debugger, which films a recording an agent starts: it started once the
+    /// debugger was back from a stretch without it.
+    pub fn video_late_start(&self) -> Option<(Millis, bool)> {
+        let video = self.video.as_ref()?;
+        if video.started_at - self.started_at < VIDEO_LATE_MS {
+            return None;
+        }
+        // The stretch the debugger came back from right before the video
+        // started, whichever it was.
+        let waited = self.debugger_free.iter().any(|stretch| {
+            stretch.to.is_some_and(|back| {
+                back <= video.started_at && video.started_at - back < VIDEO_AFTER_DEBUGGER_MS
+            })
+        });
+        Some((video.started_at, waited))
+    }
 }
+
+/// A video that starts this long after the recording or more is said to
+/// start late (see [`Recording::video_late_start`]).
+pub const VIDEO_LATE_MS: Millis = 2000.0;
+/// How soon a video that waited for the debugger starts once it is back: its
+/// first frame, within the video's start timeout.
+const VIDEO_AFTER_DEBUGGER_MS: Millis = 6000.0;
 
 /// How soon after a click a submit is that click's (its form's submit
 /// button), not a second act.
@@ -3157,6 +3183,39 @@ pub(crate) mod tests {
             ),
         ]);
         assert_eq!(rec.totals.navigations, 2);
+    }
+
+    #[test]
+    fn a_late_video_waited_for_the_debugger_coming_back_from_any_stretch() {
+        let mode = |t: Millis, mode: CaptureMode| Record::CaptureMode {
+            t,
+            mode,
+            reason: String::new(),
+        };
+        let video = |t: Millis| Record::Video {
+            t,
+            file: "video.webm".into(),
+            source: crate::protocol::VideoSource::Screencast,
+            mime: "video/webm".into(),
+        };
+        let records = |video_at: Millis| {
+            vec![
+                start("https://a.test/"),
+                // Back at 3 s, cut off again at 3.1 s, back at 9 s.
+                mode(0.0, CaptureMode::NoDebugger),
+                mode(3_000.0, CaptureMode::Debugger),
+                mode(3_100.0, CaptureMode::NoDebugger),
+                mode(9_000.0, CaptureMode::Debugger),
+                video(video_at),
+            ]
+        };
+        assert_eq!(build(&records(9_200.0)).video_late_start(), Some((9_200.0, true)));
+        assert_eq!(build(&records(3_050.0)).video_late_start(), Some((3_050.0, true)));
+        // Long after any return, it is late for some other reason.
+        assert_eq!(
+            build(&records(20_000.0)).video_late_start(),
+            Some((20_000.0, false))
+        );
     }
 
     #[test]

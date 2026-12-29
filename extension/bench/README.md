@@ -347,3 +347,17 @@ Before and after, three runs each (main and VP8 interleaved), medians [runs]:
 Every recording of both recorded the same: all 211 requests with their
 bodies, all 142 console lines, the 4 steps, 6 screenshots and the video
 (215–225 frames, 1280 × 600).
+
+## Another extension's frame
+
+`node bench/other-frame.js` (with `CHROME` and `--host` as above) checks a
+recording on a page that holds another extension's frame now and then, as
+an AI agent's "working here" overlay or a password manager's menu does:
+Chrome refuses stepcast the debugger while it is there. A second test
+extension, `bench/fixtures/frame-extension`, puts its frame into the page
+and takes it out when the page asks. It records with `--video` three times:
+with the frame in at the start and then coming and going five times (the
+debugger must be back within a second of each leave, the video start once
+it is first back, and the page keep its size), with the frame never leaving (no video, and the
+report says why), and with no frame (as before). It prints one JSON line a
+run and exits non-zero when a check fails.

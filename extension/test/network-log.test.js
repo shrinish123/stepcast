@@ -2,8 +2,8 @@
 // host redacts and the report reads, and noise is left out.
 
 import assert from 'node:assert/strict';
-import { beforeEach, test } from 'node:test';
-import { MAX_OPEN_REQUESTS, NetworkLog, headerObject, isNoise, isNoiseEvent, postData, statusProtocol, withoutFragment } from '../src/network-log.js';
+import { beforeEach, mock, test } from 'node:test';
+import { ADOPT_MS, MAX_OPEN_REQUESTS, NetworkLog, headerObject, isNoise, isNoiseEvent, postData, statusProtocol, takeEnded, withoutFragment } from '../src/network-log.js';
 
 let listeners;
 
@@ -229,4 +229,139 @@ test('a page Chrome prerenders is not the tab’s, and does not make the next pa
   fire('onSendHeaders', { requestId: '30', url: 'https://a.test/b', type: 'main_frame', frameId: 7, documentLifecycle: 'prerender', requestHeaders: [] });
   assert.deepEqual(events, []);
   assert.equal(log.takeDocument('https://a.test/b'), false);
+});
+
+// Requests the debugger saw start before it was cut off (src/recorder.js hands them over).
+
+const seen = (requestId, url, t, method = 'GET') => ({ requestId, url: `https://a.test/${url}`, method, type: 'XHR', t });
+
+test('a request the debugger saw start ends under its ID at chrome.webRequest\'s next event of it, a redirect included', () => {
+  const { log, events } = recording();
+  log.adopt([seen('D1', 'a', Date.now()), seen('D2', 'r', Date.now())]);
+  fire('onResponseStarted', { requestId: '9', url: 'https://a.test/a', type: 'xmlhttprequest', statusCode: 200, responseHeaders: [] });
+  fire('onCompleted', { requestId: '9', url: 'https://a.test/a', type: 'xmlhttprequest', statusCode: 200 });
+  // A redirect: its next hop is announced under the same ID, carrying it, as the debugger does.
+  fire('onBeforeRedirect', { requestId: '10', url: 'https://a.test/r', type: 'xmlhttprequest', statusCode: 302, responseHeaders: [] });
+  fire('onBeforeRequest', { requestId: '10', url: 'https://a.test/r2', type: 'xmlhttprequest' });
+  fire('onSendHeaders', { requestId: '10', url: 'https://a.test/r2', type: 'xmlhttprequest', requestHeaders: [] });
+  fire('onCompleted', { requestId: '10', url: 'https://a.test/r2', type: 'xmlhttprequest', statusCode: 200 });
+  assert.deepEqual(
+    events.map(([method, params]) => [method, params.requestId]),
+    [
+      ['Network.responseReceived', 'D1'],
+      ['Network.loadingFinished', 'D1'],
+      ['Network.requestWillBeSent', 'D2'],
+      ['Network.loadingFinished', 'D2'],
+    ],
+  );
+  assert.equal(events[2][1].redirectResponse.status, 302);
+  assert.equal(log.adopted.length, 0);
+});
+
+test('identical requests in flight are not guessed at from chrome.webRequest\'s events', () => {
+  const { log, events } = recording();
+  const t = Date.now();
+  // Three no-store POSTs to the same GraphQL endpoint, answered in another order.
+  log.adopt(['D1', 'D2', 'D3'].map((id, i) => seen(id, 'graphql', t - 30 + i, 'POST')));
+  for (const [id, status] of [['9', 203], ['7', 201], ['8', 202]]) {
+    fire('onResponseStarted', { requestId: id, url: 'https://a.test/graphql', method: 'POST', type: 'xmlhttprequest', statusCode: status, responseHeaders: [] });
+    fire('onCompleted', { requestId: id, url: 'https://a.test/graphql', method: 'POST', type: 'xmlhttprequest', statusCode: status });
+  }
+  // None taken: which webRequest request is which is not known.
+  assert.deepEqual(events, []);
+  assert.equal(log.adopted.length, 3);
+  // A request with an address of its own still is.
+  log.adopt([seen('D4', 'only', t)]);
+  fire('onCompleted', { requestId: '10', url: 'https://a.test/only', type: 'xmlhttprequest', statusCode: 200 });
+  assert.deepEqual(events.map(([, params]) => params.requestId), ['D4']);
+});
+
+test('the resource timing ends identical requests made together without a response that may be another\'s', () => {
+  const cut = 1_000_000;
+  const adopted = ['D1', 'D2', 'D3'].map((id, i) => ({ ...seen(id, 'graphql', cut - 300 + i, 'POST'), cutAt: cut }));
+  const ended = [
+    takeEnded(adopted, { url: 'https://a.test/graphql', start: cut - 301, end: cut + 400, status: 202 }),
+    takeEnded(adopted, { url: 'https://a.test/graphql', start: cut - 300, end: cut + 100, status: 201 }),
+    takeEnded(adopted, { url: 'https://a.test/graphql', start: cut - 299, end: cut + 900, status: 203 }),
+  ];
+  assert.deepEqual(ended.map((request) => [request.requestId, request.unsure === true]), [
+    ['D1', true],
+    ['D2', true],
+    ['D3', false],
+  ]);
+});
+
+test('requests waited for longer than ADOPT_MS are let go', () => {
+  mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  try {
+    const { log, events } = recording();
+    log.adopt([seen('D1', 'old', Date.now())]);
+    mock.timers.tick(ADOPT_MS + 1);
+    fire('onCompleted', { requestId: '7', url: 'https://a.test/old', type: 'xmlhttprequest', statusCode: 200 });
+    assert.deepEqual(events, []);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('the resource timing ends a request that started before the cut-off, closest in time, never one the page made after it', () => {
+  const cut = 1_000_000;
+  const adopted = [
+    { ...seen('D1', 'poll', cut - 900), cutAt: cut },
+    { ...seen('D2', 'poll', cut - 100), cutAt: cut },
+  ];
+  // The page polls again after the cut-off: that entry is not one of them.
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut + 400, end: cut + 450 }), null);
+  // Nor is an identical request that ended well before the cut-off (its end was the debugger's).
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut - 100, end: cut - 500 }), null);
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut - 95, end: cut + 300 })?.requestId, 'D2');
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll#x', start: cut - 899, end: cut + 10 })?.requestId, 'D1');
+  assert.equal(adopted.length, 0);
+  // Too far from when the debugger saw it start.
+  assert.equal(takeEnded([{ ...seen('D3', 'x', cut - 5000), cutAt: cut }], { url: 'https://a.test/x', start: cut - 100, end: cut + 5 }), null);
+});
+
+test('when the debugger is back, the requests it saw start are its again: no end of theirs is sent twice', () => {
+  const { log, events } = recording();
+  log.adopt([seen('D1', 'slow', Date.now()), seen('D2', 'unseen', Date.now())]);
+  // Seen once by chrome.webRequest, then the debugger comes back.
+  fire('onResponseStarted', { requestId: '7', url: 'https://a.test/slow', type: 'xmlhttprequest', statusCode: 200, responseHeaders: [] });
+  // One of the log's own stays followed to its end.
+  fire('onBeforeRequest', { requestId: '8', url: 'https://a.test/own', type: 'xmlhttprequest' });
+  const left = log.stopNew();
+  assert.deepEqual(left.map((request) => request.requestId), ['D2']);
+  fire('onCompleted', { requestId: '7', url: 'https://a.test/slow', type: 'xmlhttprequest', statusCode: 200 });
+  fire('onCompleted', { requestId: '8', url: 'https://a.test/own', type: 'xmlhttprequest', statusCode: 200 });
+  assert.deepEqual(
+    events.map(([method, params]) => [method, params.requestId]),
+    [
+      ['Network.responseReceived', 'D1'],
+      ['Network.requestWillBeSent', 'webrequest-8'],
+      ['Network.loadingFinished', 'webrequest-8'],
+    ],
+  );
+  assert.equal(log.listening, false);
+});
+
+test('identical requests made together take their resource timing ends in the order they were made', () => {
+  const cut = 1_000_000;
+  const adopted = ['D1', 'D2', 'D3'].map((id, i) => ({ ...seen(id, 'slow', cut - 300 + i), cutAt: cut }));
+  // Chrome lets one through at a time: two have ended, the third is still in flight.
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/slow', start: cut - 301, end: cut + 1200 })?.requestId, 'D1');
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/slow', start: cut - 301, end: cut + 2700 })?.requestId, 'D2');
+  assert.deepEqual(adopted.map((request) => request.requestId), ['D3']);
+});
+
+test('the resource timing of a request chrome.webRequest ended already is not taken for another', () => {
+  const { log } = recording();
+  const t = Date.now();
+  log.adopt([seen('D1', 'slow', t)]);
+  fire('onCompleted', { requestId: '7', url: 'https://a.test/slow', type: 'xmlhttprequest', statusCode: 200 });
+  // An identical request in flight at a later cut-off.
+  log.adopt([seen('D2', 'slow', t + 5)]);
+  const left = log.stopNew();
+  assert.deepEqual(left.map((request) => request.requestId), ['D2']);
+  // The first one's entry, then its own.
+  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t + 5, end: Date.now() }, log.toldEnds), null);
+  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t + 5, end: Date.now() + 1500 }, log.toldEnds)?.requestId, 'D2');
 });

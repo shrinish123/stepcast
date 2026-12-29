@@ -505,6 +505,103 @@ test('without the debugger a tab that tab capture refuses gets no video, and the
   assert.equal(video.has('s1'), false);
 });
 
+test('without the debugger or tab capture, a video the recorder will start later tells nothing yet, and can start then', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  fake.captureRefused = true;
+  assert.equal(await video.start(session, host.post, { noScreencast: 'the tab is recorded without the debugger', later: () => true }), 'later');
+  assert.deepEqual(host.types(), []);
+  assert.deepEqual(fake.commands, [], 'no screencast was asked for');
+  assert.equal(documentTypes().includes('start'), false);
+  assert.equal(video.has('s1'), false);
+  assert.equal(video.takeFailure('s1'), null);
+  // The debugger is back: it starts as a screencast, and the host hears of it now.
+  assert.equal(await video.start(session, host.post, { later: () => false }), 'screencast');
+  assert.deepEqual(host.types(), ['video-start']);
+  await video.stop('s1');
+});
+
+test('a screencast whose debugger is cut off while it starts is given up at once, untold, to start again later', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  fake.captureRefused = true;
+  fake.startGate = deferred();
+  const started = video.start(session, host.post, { later: (cutOff) => cutOff });
+  await until(() => fake.commands.some(([method]) => method === 'Page.startScreencast'));
+  await video.debuggerLost('s1', 'Chrome cut off the debugger');
+  // Without waiting for the start's time.
+  assert.equal(await started, 'later');
+  assert.deepEqual(host.types(), []);
+  assert.equal(video.has('s1'), false);
+  assert.ok(fake.commands.some(([method]) => method === 'Page.stopScreencast'));
+  assert.equal(fake.toDocument.find((m) => m.type === 'stop')?.session, 's1');
+});
+
+test('a screencast that Chrome cut off as it was asked for is given up untold too', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  fake.captureRefused = true;
+  const send = fake.chrome.debugger.sendCommand;
+  fake.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Page.startScreencast') throw new Error('Debugger is not attached to the tab with id: 7.');
+    return send(target, method, params);
+  };
+  let told = null;
+  assert.equal(await video.start(session, host.post, { later: (cutOff) => ((told = cutOff), true) }), 'later');
+  assert.equal(told, true);
+  assert.deepEqual(host.types(), []);
+  // Without a later start, it says so in words of its own.
+  assert.equal(await video.start(session, host.post, { later: () => false }), null);
+  assert.equal(host.sent[0].reason, 'could not start: Chrome cut off the debugger, which films the video, as the video started');
+});
+
+test('a start the debugger was cut off during, never answered, is started again later under a new name in the document', async () => {
+  const video = new VideoCapture({ startTimeoutMs: 30 });
+  const host = fakeHost();
+  fake.captureRefused = true;
+  fake.startGate = deferred();
+  const first = video.start(session, host.post, { later: () => true });
+  await until(() => fake.commands.some(([method]) => method === 'Page.startScreencast'));
+  await video.debuggerLost('s1', 'Chrome cut off the debugger');
+  assert.equal(await first, 'later');
+  assert.deepEqual(host.types(), []);
+  // The document is told to drop it, by its own name.
+  assert.deepEqual(fake.toDocument.find((m) => m.type === 'stop')?.session, 's1');
+  fake.startGate.resolve();
+  fake.startGate = null;
+  assert.equal(await video.start(session, host.post, { later: () => false }), 'screencast');
+  const starts = fake.toDocument.filter((m) => m.type === 'start').map((m) => m.session);
+  assert.deepEqual(starts, ['s1', 's1#2']);
+  // The end of the first, coming late from the document, is not the second's.
+  video.onDocumentMessage(fromDocument('ended', { t: 5, reason: 'the recording stopped before the video began' }));
+  assert.equal(video.has('s1'), true);
+  assert.deepEqual(host.types(), ['video-start']);
+  await video.stop('s1');
+});
+
+test('a video stopped while it starts says why, not that it was stopped', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  fake.captureRefused = true;
+  fake.startGate = deferred();
+  const started = video.start(session, host.post);
+  await until(() => fake.commands.some(([method]) => method === 'Page.startScreencast'));
+  video.stop('s1', 'the host saves no more video');
+  fake.startGate.resolve();
+  await started;
+  assert.equal(fake.toDocument.find((m) => m.type === 'stop')?.reason, 'the host saves no more video');
+});
+
+test('a video that cannot start says why in words of its own, not Chrome\'s', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  fake.chrome.offscreen.createDocument = async () => {
+    throw new Error('Only a single offscreen document may be created.');
+  };
+  assert.equal(await video.start(session, host.post), null);
+  assert.match(host.sent[0].reason, /^could not start: Chrome did not open the page of this extension that encodes the video$/);
+});
+
 test('without the debugger tab capture still films the tab', async () => {
   const video = new VideoCapture();
   const host = fakeHost();

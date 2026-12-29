@@ -766,7 +766,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 json!({
                     "match": {"type": "string", "maxLength": MAX_MATCH, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
                     "redact": {"type": "boolean", "description": "Redact the recording (default true). false records it with redaction off: passwords, tokens, cookies, typed values and screenshots are saved as the page had them, and the report and get_summary say so. Only when the user asks for it, for test accounts."},
-                    "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes, or, while the tab is not the one showing in its window, from frames captured 2 a second. On a page where Chrome refuses the debugger (a password manager's frame) there is no video; `limits` says so."},
+                    "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes, or, while the tab is not the one showing in its window, from frames captured 2 a second. On a page where Chrome refuses the debugger (another extension's frame: a password manager's, an agent's overlay) the video starts only once Chrome lets stepcast debug the tab, which it asks every second; `limits` says so, and get_summary's video.starts_at_ms says when it started."},
                 }),
                 &[],
             ),
@@ -889,7 +889,7 @@ pub fn definitions() -> Vec<ToolDef> {
                  why a video that was asked for did not record; null without one), the stretches \
                  recorded without Chrome's debugger (`debugger_free`: from_ms, to_ms or null, and why; \
                  Chrome refuses the debugger on pages that hold another extension's frame, such as a \
-                 password manager's; meanwhile requests have no bodies, console messages come from a \
+                 password manager's or an agent's overlay; meanwhile requests have no bodies, console messages come from a \
                  script in the page and screenshots only of the tab on screen), frames on other \
                  origins and workers whose requests and console messages were not recorded \
                  (`not_recorded`: t_ms, target {{type, origin}} or null for all of them, reason and \
