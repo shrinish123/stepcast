@@ -133,13 +133,14 @@ pub(super) enum TextKind {
 ///   mixed or not (`4111 1111-1111\u{a0}1111`, `4111 - 1111 - …`), or all by
 ///   `+` or all by `%20`, as forms and URLs encode a space;
 /// - two to five groups of at least 4 digits (the last of 3 at least), 13
-///   to 19 in all, joined by one kind of separator throughout (`4111 1111
-///   11111111`, `378282 246310005`), with no decimal number next to them;
+///   to 19 in all, joined by one kind of separator throughout (spaces and
+///   dashes count as one: `4111 1111 11111111`, `378282 246310005`), with
+///   no decimal number next to them;
 /// - 4-4-4-4 or 4-6-5 all joined by `.`, by `/` or by `%2F`, on its own
 ///   (`4111.1111.1111.1111`; not `v1.4111.1111…` or `…1111.5`).
 ///
 /// The fraction of a decimal number (`.41`, `0.4111…`) is never a card,
-/// unless a grouped one follows it (`Step 1.4111 1111 1111 1111`), and a
+/// unless a card in a layout follows it (`Step 1.4111 1111 1111 1111`), and a
 /// whole part (`13.`) ends one at most (`4111…1111.00`, a card and an amount
 /// run together). So numbers in SVG paths, CSS and page data (`414
 /// 1.414-5.102-5.102`), which one in ten would pass the Luhn check, are left
@@ -340,21 +341,20 @@ fn card_windows(bytes: &[u8], groups: &[Range<usize>], starts: usize, spans: &mu
             }
         }
         let lengths = &lengths[..count];
-        // In a layout, joined by spaces or dashes, the first group may
-        // follow a list number: `Step 1.4111 1111 1111 1111`.
-        if !fraction || matches!(separator, Separator::Space | Separator::Dash) {
-            for layout in CARD_LAYOUTS {
-                if lengths.starts_with(layout) {
-                    let window = &groups[first..first + layout.len()];
-                    if passes_luhn(bytes, window) {
-                        add(group.start..window[window.len() - 1].end);
-                    }
+        // In a layout the first group may follow a list number: `Step
+        // 1.4111 1111 1111 1111`.
+        for layout in CARD_LAYOUTS {
+            if lengths.starts_with(layout) {
+                let window = &groups[first..first + layout.len()];
+                if passes_luhn(bytes, window) {
+                    add(group.start..window[window.len() - 1].end);
                 }
             }
         }
         // Groups of at least 4 digits in another way, with one kind of
-        // separator throughout and no decimal number next to them.
-        if fraction || (group.start > 0 && bytes[group.start - 1] == b'.') {
+        // separator throughout (spaces and dashes count as one) and no
+        // decimal number next to them.
+        if fraction {
             continue;
         }
         let mut total = 0;
@@ -362,7 +362,9 @@ fn card_windows(bytes: &[u8], groups: &[Range<usize>], starts: usize, spans: &mu
             let last = &groups[first + size - 1];
             // The last group may be of 3 digits (`4111 11111 1111 111`).
             let short = lengths[size - 1] < 4;
-            if (short && (size == 1 || lengths[size - 1] < 3)) || (size > 1 && kinds[size - 1] != separator) {
+            if (short && (size == 1 || lengths[size - 1] < 3))
+                || (size > 1 && !kinds[size - 1].mixes_with(separator))
+            {
                 break;
             }
             total += lengths[size - 1];
@@ -370,12 +372,7 @@ fn card_windows(bytes: &[u8], groups: &[Range<usize>], starts: usize, spans: &mu
                 break;
             }
             let layout = CARD_LAYOUTS.contains(&&lengths[..size]);
-            if size >= 2
-                && total >= 13
-                && !layout
-                && !is_whole_part(bytes, last)
-                && bytes.get(last.end) != Some(&b'.')
-            {
+            if size >= 2 && total >= 13 && !layout && !is_whole_part(bytes, last) {
                 let window = &groups[first..first + size];
                 if passes_luhn(bytes, window) {
                     add(group.start..last.end);
