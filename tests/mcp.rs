@@ -204,7 +204,8 @@ fn legacy_clients_initialize_then_list_and_call_tools() {
             "get_request",
             "get_console",
             "export_har",
-            "get_screenshot"
+            "get_screenshot",
+            "get_element"
         ]
     );
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
@@ -264,7 +265,7 @@ fn modern_clients_discover_then_call_tools_with_meta() {
 
     let list = server.request(2, "tools/list", json!({"_meta": meta()}));
     assert_eq!(list["result"]["resultType"], "complete");
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
     // The list only changes with the binary, so clients may keep it.
     assert_eq!(list["result"]["ttlMs"], 3_600_000);
     assert_eq!(list["result"]["cacheScope"], "private");

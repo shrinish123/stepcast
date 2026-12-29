@@ -364,12 +364,10 @@ impl Dom {
         if !self.matches_compound(id, last) {
             return false;
         }
-        let Some((combinator, _)) = complex.last() else {
+        // Each entry carries how to step left from it to the one before.
+        let Some((combinator, _)) = rest.last() else {
             return true;
         };
-        if rest.is_empty() {
-            return true;
-        }
         let combinator = *combinator;
         match combinator {
             Combinator::Child => self.parent_element(id).is_some_and(|p| self.matches(p, rest)),

@@ -1319,7 +1319,7 @@ pub fn definitions() -> Vec<ToolDef> {
             input_schema: object(
                 json!({
                     "session": session_arg(),
-                    "selector": {"type": "string", "description": "A CSS selector, such as `form#login button[type=submit]`."},
+                    "selector": {"type": "string", "maxLength": MAX_SELECTOR, "description": "A CSS selector, such as `form#login button[type=submit]`."},
                     "t_ms": {"type": "integer", "minimum": 0, "description": "The moment, in ms after the recording started."},
                     "step": {"type": "integer", "minimum": 1, "description": "A step's number in the report (`step` in get_steps): the page as it acted."},
                     "index": {"type": "integer", "minimum": 0, "description": "Which of the matching elements, from 0. Default 0."},

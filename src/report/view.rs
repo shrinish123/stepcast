@@ -3294,6 +3294,7 @@ mod tests {
                         r#" type="application/octet-stream" id="network-data""#,
                         r#" type="application/octet-stream" id="console-data""#,
                         r#" type="application/octet-stream" id="agent-brief""#,
+                        r#" type="application/json" id="step-styles""#,
                     ]
                     .contains(&attributes),
                     "{attributes}"
@@ -3302,8 +3303,8 @@ mod tests {
             }
         }
         assert_eq!(
-            scripts, 6,
-            "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer and the player"
+            scripts, 7,
+            "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer, the player and the inspector"
         );
         assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay">"#));
         // The devtools panel is beside it, with a tab for each pane that has

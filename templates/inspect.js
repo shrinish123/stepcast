@@ -935,7 +935,6 @@
 
     /** Shows `el` in the pane. */
     const render = (el) => {
-      const started = performance.now();
       lastShown = player.now();
       const w = win();
       const { rect, margin, border, padding, cs } = boxModel(el);
@@ -1016,12 +1015,10 @@
             ...aria,
           ]))),
       );
-      pane.dataset.openMs = String(Math.round((performance.now() - started) * 10) / 10);
       // The rules after the first paint: on a page with a large stylesheet
       // they take longer than the rest.
       setTimeout(() => {
         if (pinnedNode !== el || !rulesHolder.isConnected) return;
-        const t0 = performance.now();
         const { rules, complete } = matchedRules(el);
         rulesHolder.replaceChildren(
           ...(rules.length === 0 ? [h('p', { class: 'dt-muted', text: 'None' })] : rules.slice(0, 60).map((rule) => h('div', { class: 'inspect-rule' },
@@ -1030,7 +1027,6 @@
           rules.length > 60 ? h('p', { class: 'dt-muted', text: `${rules.length - 60} more` }) : null,
           complete ? null : h('p', { class: 'dt-muted', text: `Checked the first ${RULES_LIMIT.toLocaleString('en-US')} rules.` }),
         );
-        pane.dataset.rulesMs = String(Math.round((performance.now() - t0) * 10) / 10);
       }, 0);
     };
   }

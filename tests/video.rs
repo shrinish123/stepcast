@@ -520,8 +520,8 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     }
     assert_eq!(
         (scripts, hashes),
-        (6, 6),
-        "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer and the player"
+        (7, 7),
+        "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer, the player and the inspector"
     );
 
     // A video too large to embed plays from beside the report, with the replay.
