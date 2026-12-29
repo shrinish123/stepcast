@@ -1058,21 +1058,15 @@ impl RecordingBuilder {
             }
             Record::TabSkipped { url, reason, .. } => {
                 let reason = truncate(reason, MAX_NAME);
-                match self
-                    .recording
-                    .tabs_skipped
-                    .iter_mut()
-                    .find(|known| known.reason == reason)
-                {
-                    Some(known) => known.count += 1,
-                    None if self.recording.tabs_skipped.len() < MAX_SKIP_REASONS => {
-                        self.recording.tabs_skipped.push(SkippedTabs {
-                            reason,
-                            url: truncate(url, MAX_TEXT),
-                            count: 1,
-                        })
-                    }
-                    None => {}
+                let skipped = &mut self.recording.tabs_skipped;
+                if let Some(known) = skipped.iter_mut().find(|known| known.reason == reason) {
+                    known.count += 1;
+                } else if skipped.len() < MAX_SKIP_REASONS {
+                    skipped.push(SkippedTabs {
+                        reason,
+                        url: truncate(url, MAX_TEXT),
+                        count: 1,
+                    });
                 }
             }
             // Read by `report::read_recording`, which hands each tab's records to a builder of its own.
