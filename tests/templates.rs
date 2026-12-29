@@ -1,0 +1,143 @@
+//! Development mode: with a `templates` folder to read from, a report takes
+//! its scripts and styles from it, and without one, or with the checkout's
+//! own, it is the same report.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+use stepcast::report::{self, TEMPLATE_FILES, VideoMode};
+
+fn checkout() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("templates")
+}
+
+/// A session with a replay, so every file the page can hold is in it.
+fn session(dir: &Path) {
+    let events = r#"{"type":"session_start","t":1000.0,"url":"https://app.test/","title":"App"}
+{"type":"session_end","t":2000.0,"reason":"stopped"}
+"#;
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("events.jsonl"), events).unwrap();
+    fs::write(dir.join("meta.json"), "{}").unwrap();
+    let replay = r#"{"seg":"a","events":[{"type":4,"timestamp":1000,"data":{"href":"https://app.test/","width":800,"height":600}},{"type":2,"timestamp":1001,"data":{"node":{"type":0,"childNodes":[],"id":1},"initialOffset":{"left":0,"top":0}}}]}
+"#;
+    fs::write(dir.join("replay.jsonl"), replay).unwrap();
+}
+
+/// A copy of the checkout's templates to change.
+fn copy_of_templates(to: &Path) {
+    for file in TEMPLATE_FILES {
+        fs::create_dir_all(to.join(file).parent().unwrap()).unwrap();
+        fs::copy(checkout().join(file), to.join(file)).unwrap();
+    }
+}
+
+fn append(file: &Path, text: &str) {
+    let mut content = fs::read_to_string(file).unwrap();
+    content.push_str(text);
+    fs::write(file, content).unwrap();
+}
+
+fn build(dir: &Path, templates: Option<&Path>) -> String {
+    let path = report::build_from(dir, VideoMode::Auto, templates).unwrap();
+    fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn the_checkouts_templates_make_the_same_report_as_the_built_in_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    session(tmp.path());
+    let built_in = build(tmp.path(), None);
+    assert!(built_in.contains(r#"id="replay-events""#));
+    assert_eq!(build(tmp.path(), Some(&checkout())), built_in);
+}
+
+#[test]
+fn changed_templates_show_in_the_report_under_their_hashes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    let templates = tmp.path().join("templates");
+    session(&dir);
+    copy_of_templates(&templates);
+    append(&templates.join("panels.css"), ".dev-panels { color: red }\n");
+    append(&templates.join("report.css"), "  .dev-page { color: red }\n");
+    append(&templates.join("panels.js"), "// dev panels script\n");
+
+    let html = build(&dir, Some(&templates));
+
+    assert!(html.contains(".dev-panels { color: red }"));
+    assert!(html.contains(".dev-page { color: red }"));
+    // Styles are allowed inline; a script runs only under its own hash.
+    let script = fs::read_to_string(templates.join("panels.js")).unwrap();
+    assert!(html.contains(&format!("<script>{script}</script>")));
+    let hash = format!("'sha256-{}'", STANDARD.encode(Sha256::digest(script)));
+    let built_in = build(&dir, None);
+    assert!(html.contains(&hash) && !built_in.contains(&hash));
+}
+
+#[test]
+fn a_missing_template_is_an_error_that_names_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
+    let templates = tmp.path().join("templates");
+    session(&dir);
+    copy_of_templates(&templates);
+    fs::remove_file(templates.join("panels.css")).unwrap();
+
+    let err = report::build_from(&dir, VideoMode::Auto, Some(&templates)).unwrap_err();
+
+    assert!(format!("{err:#}").contains("panels.css"), "{err:#}");
+    assert!(!dir.join(report::REPORT_FILE).exists());
+}
+
+struct Watching(Child);
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn watch_builds_again_when_a_template_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sessions/s1");
+    let templates = tmp.path().join("templates");
+    session(&dir);
+    copy_of_templates(&templates);
+    let mut child = Watching(
+        Command::new(env!("CARGO_BIN_EXE_stepcast"))
+            .args(["report", "--force", "--watch", "s1"])
+            .env("STEPCAST_HOME", tmp.path())
+            .env(report::TEMPLATES_VAR, &templates)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let (send, lines) = mpsc::channel();
+    let stdout = BufReader::new(child.0.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
+    let next = || {
+        lines
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a report is built")
+    };
+
+    assert!(next().ends_with(report::REPORT_FILE));
+    append(&templates.join("panels.css"), ".watched { color: red }\n");
+    let path = next();
+
+    assert!(fs::read_to_string(path).unwrap().contains(".watched"));
+}
