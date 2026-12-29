@@ -72,7 +72,7 @@
   /** Attributes a selector may name an element by, after its id and test ids. */
   const NAMING_ATTRIBUTES = ['name', 'aria-label', 'placeholder', 'type', 'role', 'title', 'alt', 'href'];
   /** Class names a build tool made up (CSS modules, styled-components, Tailwind's arbitrary values): they change with each build. */
-  const MADE_UP_CLASS = /^(css|sc|jsx|emotion|styled)-|^[a-z]{1,3}[A-Z0-9][a-zA-Z0-9]{4,}$|__[a-zA-Z0-9]{5,}$|[[\]:/@.!#%]|^\d/;
+  const MADE_UP_CLASS = /^(css|sc|jsx|emotion|styled)-|^[a-z]{1,3}[A-Z0-9][a-zA-Z0-9]{4,}$|__[a-zA-Z0-9]{5,}$|[-_](?=[a-zA-Z0-9]*[A-Z])(?=[a-zA-Z0-9]*[a-z0-9])[a-zA-Z0-9]{5,6}$|[[\]:/@.!#%]|^\d/;
 
   /** A value fit to name an element by: present, short, and not masked. */
   function usable(value) {
@@ -455,11 +455,13 @@
       area.remove();
     }
     if (button) {
-      const label = button.querySelector('.inspect-copy-label');
-      const before = label.textContent;
-      label.textContent = ok ? 'Copied' : 'Could not copy';
+      // The icon turns to a tick for a moment; screen readers hear it.
+      const icon = button.querySelector('.icon');
+      button.querySelector('.inspect-copy-label').textContent = ok ? 'Copied' : 'Could not copy';
+      icon.className = `icon ${ok ? 'i-check' : 'i-close'}`;
       setTimeout(() => {
-        label.textContent = before;
+        icon.className = 'icon i-copy';
+        button.querySelector('.inspect-copy-label').textContent = '';
       }, 1500);
     }
   };
@@ -626,6 +628,11 @@
       if (player.playing()) {
         player.pause();
       }
+      // The pointer's outline steps aside until the pointer moves again.
+      if (hoverBox) {
+        hoverBox.hidden = true;
+        hovered = null;
+      }
       draw(pinBox, el);
       render(el);
       if (fromReplay) {
@@ -757,18 +764,20 @@
 
     const section = (title, open, ...body) => h('details', { class: 'dt-section inspect-section', open }, h('summary', { text: title }), ...body);
 
+    /** An icon button that copies `value`; it says Copied for a moment. */
     const copyButton = (label, value) => h('button', {
       type: 'button',
-      class: 'dt-button inspect-copy',
-      title: value,
+      class: 'dt-icon-button inspect-copy',
+      title: label,
+      'aria-label': label,
       onclick: (event) => copy(value, event.currentTarget),
-    }, h('span', { class: 'icon i-copy', 'aria-hidden': 'true' }), h('span', { class: 'inspect-copy-label', text: label }));
+    }, h('span', { class: 'icon i-copy', 'aria-hidden': 'true' }), h('span', { class: 'inspect-copy-label visually-hidden', role: 'status', text: '' }));
 
     /** One line of the tree for `node`: its start tag, or its text. */
     const treeLine = (node, current) => {
       if (node.nodeType === 3) {
         const text = squash(node.textContent);
-        return text ? h('div', { class: 'dt-leaf inspect-text', text: clip(text, 80) }) : null;
+        return text ? h('div', { class: 'dt-leaf inspect-text', text: short(text, 80) }) : null;
       }
       if (node.nodeType !== 1) {
         return null;
@@ -776,7 +785,7 @@
       const masked = inMaskedArea(node);
       const attrs = Array.from(node.attributes ?? []).filter((a) => a.name !== '_csstext').slice(0, 4);
       const start = h('span', { class: 'inspect-tag' }, `<${tagOf(node)}`,
-        ...attrs.map((a) => h('span', {}, ' ', h('span', { class: 'dt-key', text: a.name }), '=', h('span', { class: 'dt-string', text: `"${clip(masked && a.name !== 'class' ? '…' : a.value, 40)}"` }))),
+        ...attrs.map((a) => h('span', {}, ' ', h('span', { class: 'dt-key', text: a.name }), '=', h('span', { class: 'dt-string', text: `"${short(masked && a.name !== 'class' ? '…' : a.value, 40)}"` }))),
         node.attributes.length > attrs.length ? ' …' : '', '>');
       const kids = Array.from(node.childNodes).filter((c) => c.nodeType === 1 || (c.nodeType === 3 && squash(c.textContent)));
       const row = h('div', { class: `dt-node inspect-node${node === current ? ' current' : ''}` });
@@ -811,6 +820,9 @@
       }
       return row;
     };
+
+    /** `text` cut to `max` characters with an ellipsis, for a line of the tree. */
+    const short = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
     const MAX_CHILDREN = 60;
     /** The lines of `node`'s children, up to a limit; never the whole document. */
@@ -980,7 +992,8 @@
 
       const { focusable, disabled } = focusState(el);
       const aria = attrs.filter((a) => a.name.startsWith('aria-')).map((a) => [a.name, a.value]);
-      const text = squash(el.textContent);
+      // As the page shows it (innerText: one layout, once, on pinning).
+      const text = squash(el.innerText ?? el.textContent);
       const recordedRect = recorded?.rect;
       const differsRect = recordedRect && ['x', 'y', 'width', 'height'].some((k, i) => Math.abs(recordedRect[i] - [rect.left, rect.top, rect.width, rect.height][i]) > 1);
 
@@ -994,14 +1007,17 @@
           recorded ? h('p', { class: 'inspect-recorded-note', text: `Step ${recorded.step} acted on this element: the key styles below are as recorded in the live page${keyRows.some((r) => r.differs) || differsRect ? ', and marked where the replay differs' : ', and the replay matches them'}.` }) : null,
           breadcrumb(el),
           tree(el),
-          h('div', { class: 'inspect-copies' },
-            copyButton('Selector', css), copyButton('XPath', xpath), copyButton('Playwright', locator),
-            copyButton('HTML', clip(cleanHtml(el.outerHTML), MAX_HTML))),
-          section('Selectors', true, kv([['CSS', css, 'mono'], ['XPath', xpath, 'mono'], ['Playwright', locator, 'mono']])),
+          section('Selectors', true, h('dl', { class: 'dt-general inspect-kv inspect-selectors' },
+            ...[['CSS', css], ['XPath', xpath], ['Playwright', locator]].flatMap(([name, value]) => [
+              h('dt', { text: name }),
+              h('dd', { class: 'mono' }, h('span', { text: value }), copyButton(`Copy ${name === 'CSS' ? 'selector' : name}`, value)),
+            ]),
+            h('dt', { text: 'HTML' }),
+            h('dd', {}, copyButton('Copy HTML', clip(cleanHtml(el.outerHTML), MAX_HTML))))),
           section(`Attributes (${attrs.length})`, true, attrs.length > 0
             ? h('table', { class: 'dt-kv' }, h('tbody', {}, ...attrs.map((a) => h('tr', {}, h('th', { scope: 'row', text: a.name }), h('td', { text: clip(cleanHtml(a.value), MAX_TEXT) })))))
             : h('p', { class: 'dt-muted', text: 'None' })),
-          text ? section('Text', true, h('p', { class: 'dt-pre inspect-textcontent', text: clip(text, MAX_TEXT) })) : null,
+          text ? section('Text', true, h('p', { class: 'inspect-textcontent', text: clip(text, MAX_TEXT) })) : null,
           section('Styles', true, styleTable(keyRows, '')),
           allSection,
           rulesSection,

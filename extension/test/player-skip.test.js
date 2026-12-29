@@ -151,6 +151,7 @@ async function page({ steps = STEPS, videoLength, open = 'replay' } = {}) {
   replay.dataset.start = String(START);
   replay.dataset.end = String(START + LENGTH);
   replay.dispatchEvent = (event) => {
+    replay.player = event.detail;
     for (const handler of mediaListeners) handler({ target: { closest: () => replay }, detail: event.detail });
   };
   const videoPanel = element({ id: 'video' });
@@ -373,4 +374,16 @@ test('with a video and a replay, the video opens first and the replay waits a cl
   assert.equal(p.replayer.isPlaying(), false, 'the replay is not played');
   assert.equal(Math.round(p.replayer.t), 3115, 'the replay waits at the step');
   assert.equal(Math.round(p.video.currentTime * 1000), 3115, 'the video is at the step');
+});
+
+test('I, with the video in sight, shows the replay and turns Inspect on', async () => {
+  const p = await page({ open: null });
+  let calls = 0;
+  p.replay.player.inspect = () => {
+    calls += 1;
+  };
+  p.press('i');
+  assert.equal(calls, 1);
+  assert.equal(p.replay.hidden, false, 'the replay in sight');
+  assert.equal(p.videoPanel.hidden, true);
 });

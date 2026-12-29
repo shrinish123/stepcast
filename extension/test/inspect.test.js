@@ -244,3 +244,11 @@ test('the styles notice names what is missing, and only what could apply', () =>
 test('the HTML copied names the page’s images, not the player’s blob: URLs', () => {
   assert.equal(cleanHtml('<img src="blob:null/1234#https://a.test/x.png">'), '<img src="https://a.test/x.png">');
 });
+
+test('class names a build tool made up are not used: they change with each build', () => {
+  const header = new El('div', { class: 'prc-PageHeader-PageHeader-YLwBQ css-1x2y3z sc-bdVaJa' });
+  const { count, find } = page(new El('body', {}, [new El('main', {}, [header, new El('div')])]));
+  const selector = selectorFor(header, count);
+  assert.ok(!/YLwBQ|css-1x2y3z|sc-bdVaJa/.test(selector), selector);
+  assert.deepEqual(find(selector), [header]);
+});
