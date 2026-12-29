@@ -518,10 +518,17 @@ impl SecretMemory {
     /// remember are kept, and forgotten, exactly as without it.
     pub fn remember_added(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if self.frozen || self.known.contains(value) || !worth_remembering(value, recall) {
+        if self.frozen || !worth_remembering(value, recall) {
             return false;
         }
-        self.known.insert(value.to_string());
+        // Known only from WebSocket messages: moved here, as without them,
+        // so their tier's turnover never forgets it.
+        if self.frames_only.remove(value) {
+            self.frames.values.retain(|kept| kept != value);
+            self.frames.invalidate();
+        } else if !self.known.insert(value.to_string()) {
+            return false;
+        }
         self.added_only.insert(value.to_string());
         self.generation += 1;
         self.added.push(value.to_string());
