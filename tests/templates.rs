@@ -11,23 +11,40 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+use stepcast::host::store::SessionStore;
+use stepcast::protocol::FromExtension;
 use stepcast::report::{self, TEMPLATE_FILES, VideoMode};
 
 fn checkout() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("templates")
 }
 
-/// A session with a replay, so every file the page can hold is in it.
-fn session(dir: &Path) {
-    let events = r#"{"type":"session_start","t":1000.0,"url":"https://app.test/","title":"App"}
-{"type":"session_end","t":2000.0,"reason":"stopped"}
-"#;
-    fs::create_dir_all(dir).unwrap();
-    fs::write(dir.join("events.jsonl"), events).unwrap();
-    fs::write(dir.join("meta.json"), "{}").unwrap();
+/// A finished session `name` under `sessions`, with a replay, so every file
+/// the page can hold is in it.
+fn session(sessions: &Path, name: &str) -> PathBuf {
+    let mut store = SessionStore::new(sessions);
+    let start = FromExtension::SessionStart {
+        limits: Vec::new(),
+        session: name.into(),
+        t: 1000.0,
+        url: "https://app.test/".into(),
+        title: "App".into(),
+        request: None,
+        redact: true,
+    };
+    let end = FromExtension::SessionEnd {
+        session: name.into(),
+        t: 2000.0,
+        reason: "stopped".into(),
+    };
+    for message in [start, end] {
+        store.handle(message).unwrap();
+    }
+    let dir = sessions.join(name);
     let replay = r#"{"seg":"a","events":[{"type":4,"timestamp":1000,"data":{"href":"https://app.test/","width":800,"height":600}},{"type":2,"timestamp":1001,"data":{"node":{"type":0,"childNodes":[],"id":1},"initialOffset":{"left":0,"top":0}}}]}
 "#;
     fs::write(dir.join("replay.jsonl"), replay).unwrap();
+    dir
 }
 
 /// A copy of the checkout's templates to change.
@@ -52,18 +69,17 @@ fn build(dir: &Path, templates: Option<&Path>) -> String {
 #[test]
 fn the_checkouts_templates_make_the_same_report_as_the_built_in_ones() {
     let tmp = tempfile::tempdir().unwrap();
-    session(tmp.path());
-    let built_in = build(tmp.path(), None);
+    let dir = session(tmp.path(), "s1");
+    let built_in = build(&dir, None);
     assert!(built_in.contains(r#"id="replay-events""#));
-    assert_eq!(build(tmp.path(), Some(&checkout())), built_in);
+    assert_eq!(build(&dir, Some(&checkout())), built_in);
 }
 
 #[test]
 fn changed_templates_show_in_the_report_under_their_hashes() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("session");
+    let dir = session(tmp.path(), "s1");
     let templates = tmp.path().join("templates");
-    session(&dir);
     copy_of_templates(&templates);
     append(&templates.join("panels.css"), ".dev-panels { color: red }\n");
     append(&templates.join("report.css"), "  .dev-page { color: red }\n");
@@ -84,9 +100,8 @@ fn changed_templates_show_in_the_report_under_their_hashes() {
 #[test]
 fn a_missing_template_is_an_error_that_names_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("session");
+    let dir = session(tmp.path(), "s1");
     let templates = tmp.path().join("templates");
-    session(&dir);
     copy_of_templates(&templates);
     fs::remove_file(templates.join("panels.css")).unwrap();
 
@@ -108,13 +123,12 @@ impl Drop for Watching {
 #[test]
 fn watch_builds_again_when_a_template_changes() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("sessions/s1");
+    session(&tmp.path().join("sessions"), "s1");
     let templates = tmp.path().join("templates");
-    session(&dir);
     copy_of_templates(&templates);
     let mut child = Watching(
         Command::new(env!("CARGO_BIN_EXE_stepcast"))
-            .args(["report", "--force", "--watch", "s1"])
+            .args(["report", "--watch", "s1"])
             .env("STEPCAST_HOME", tmp.path())
             .env(report::TEMPLATES_VAR, &templates)
             .stdout(Stdio::piped())
