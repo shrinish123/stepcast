@@ -145,6 +145,16 @@
     }
   });
 
+  /**
+   * Scrolls the page so a pane opened by a link is in sight: on a narrow
+   * screen it is below the player, with its tabs above it.
+   */
+  function bringIntoView(paneBox) {
+    const box = paneBox.getBoundingClientRect();
+    if (box.top >= 0 && box.bottom <= window.innerHeight + 1) return;
+    (paneBox.closest('.devtools') ?? paneBox).scrollIntoView({ block: 'start' });
+  }
+
   /** Runs `fn` once the report's window.stepcast is there. */
   const whenReady = (fn) => {
     if (window.stepcast) fn(window.stepcast);
@@ -166,9 +176,10 @@
    * player, or the page). `keep(item)` says a row is to be kept built while
    * out of sight, so what was opened in it stays open.
    */
+  // <virtual-list> (extension/test/virtual-list.test.js)
   const OVERSCAN = 12;
 
-  function virtualList({ build, estimate, measure = false, keep = () => false, active = () => null }) {
+  function virtualList({ build, estimate, measure = false, keep = () => false, active = () => null, covered: coveredBy = null }) {
     const space = el('div', { class: 'dt-vspace', role: 'rowgroup' });
     const current = el('div', { class: 'sync-current', hidden: true, 'aria-hidden': 'true' });
     const veil = el('div', { class: 'sync-veil', hidden: true, 'aria-hidden': 'true' });
@@ -181,6 +192,8 @@
     let frame = 0;
     let fixed = 0;
     let marked = { at: -1, dim: false };
+    let relayout = 0;
+    let shift = 0;
 
     const heightOf = (item) => (measure ? (item.h ?? estimate()) : (fixed || estimate()));
     const layout = () => {
@@ -234,13 +247,21 @@
         if ((index.get(item) ?? Infinity) < firstInSight) above += height - was;
       }
       if (!moved) return;
-      layout();
-      place();
-      if (above && scroller) {
-        if (scroller === window) window.scrollBy(0, above);
-        else scroller.scrollTop += above;
-      }
-      schedule();
+      // The new heights move the rows and the list's own height at the next
+      // frame, not in this callback: changing a size an observer watches
+      // here is a ResizeObserver loop.
+      shift += above;
+      relayout ||= requestAnimationFrame(() => {
+        relayout = 0;
+        layout();
+        place();
+        if (shift && scroller) {
+          if (scroller === window) window.scrollBy(0, shift);
+          else scroller.scrollTop += shift;
+        }
+        shift = 0;
+        render();
+      });
     }) : null;
     const drop = (item, node) => {
       sizes?.unobserve(node);
@@ -261,10 +282,26 @@
     };
     const render = () => {
       frame = 0;
-      if (!space.isConnected || space.offsetParent === null) return;
+      if (printing || !space.isConnected || space.offsetParent === null) return;
       scroller ??= findScroller();
       ensureFixed();
+      // Rows that come into sight are measured here, at once, and the list
+      // laid out again before anything is painted, so they never overlap;
+      // a few passes, as what is in sight changes with their heights.
+      for (let pass = 0; pass < 4 && draw(); pass += 1) {
+        layout();
+        place();
+        if (shift && scroller) {
+          if (scroller === window) window.scrollBy(0, shift);
+          else scroller.scrollTop += shift;
+        }
+        shift = 0;
+      }
+    };
+    /** Draws the rows in sight; true when some came in with a height other than the one guessed. */
+    const draw = () => {
       const [from, to] = viewport();
+      const fresh = [];
       const first = Math.max(0, indexAt(from) - OVERSCAN);
       const last = Math.min(items.length - 1, indexAt(to) + OVERSCAN);
       const wanted = new Set();
@@ -289,9 +326,24 @@
           space.insertBefore(node, after);
           shown.set(item, node);
           sizes?.observe(node);
+          fresh.push(node);
         }
         node.style.transform = `translateY(${tops[i]}px)`;
         node.setAttribute('aria-rowindex', String(i + 2));
+      }
+      let moved = false;
+      if (measure) {
+        const firstInSight = indexAt(from);
+        for (const node of fresh) {
+          const height = node.offsetHeight;
+          const item = node.item;
+          if (!height || item.h === height) continue;
+          const was = heightOf(item);
+          item.h = height;
+          moved = true;
+          // A row above those in sight: what is in sight stays put.
+          if (index.get(item) < firstInSight) shift += height - was;
+        }
       }
       for (const [item, node] of shown) {
         // A row with focus stays until focus leaves it.
@@ -301,16 +353,49 @@
       const chosen = active();
       const tabbable = chosen && shown.has(chosen) ? chosen : items[Math.min(items.length - 1, indexAt(from))];
       for (const [item, node] of shown) node.tabIndex = item === tabbable ? 0 : -1;
+      return moved;
     };
     const schedule = () => {
       frame ||= requestAnimationFrame(render);
     };
+    // Printing: every row, in the page's flow (panels.css), so a print shows
+    // the whole list whatever box holds it on screen; back after.
+    let printing = false;
+    const printAll = (on) => {
+      if (on === printing) return;
+      printing = on;
+      space.classList.toggle('printing', on);
+      if (on) {
+        for (const item of items) {
+          let node = shown.get(item);
+          if (!node) {
+            node = item.node ?? build(item);
+            node.item = item;
+            item.node = node;
+            shown.set(item, node);
+          }
+          space.append(node);
+        }
+        return;
+      }
+      if (space.offsetParent === null) {
+        for (const [item, node] of shown) if (!node.contains(document.activeElement)) drop(item, node);
+      } else {
+        render();
+      }
+    };
+    window.addEventListener('beforeprint', () => printAll(true));
+    window.addEventListener('afterprint', () => printAll(false));
+    window.matchMedia?.('print').addEventListener?.('change', (event) => printAll(event.matches));
+    // The box the scroll listener is on, apart from `scroller`, which render
+    // may have found first: a list shown from the start still listens.
+    let listened = null;
     const listen = () => {
-      const was = scroller;
       scroller = findScroller();
-      if (was === scroller) return;
-      was?.removeEventListener('scroll', schedule);
+      if (listened === scroller) return;
+      listened?.removeEventListener('scroll', schedule);
       scroller.addEventListener('scroll', schedule, { passive: true });
+      listened = scroller;
     };
     // Showing the pane, a narrower box, a new zoom: the scroller and the row height may have changed.
     new ResizeObserver(() => {
@@ -372,47 +457,84 @@
         if (i < 0 || i >= items.length || space.offsetParent === null) return;
         listen();
         ensureFixed();
-        const [from, to] = viewport();
-        const height = to - from;
-        // Sticky bars above the list cover its top part.
-        const covered = Math.min(height / 3, 80);
-        if (align === 'nearest' && tops[i] >= from + covered && tops[i + 1] <= to) return;
-        let target;
-        if (align === 'nearest') target = tops[i] < from + covered ? tops[i] - covered : tops[i + 1] - height;
-        else if (align === 'third') target = tops[i] - height / 3;
-        else target = tops[i] - height / 2 + (tops[i + 1] - tops[i]) / 2;
-        const delta = target - from;
-        if (Math.abs(delta) < 1) return;
-        const behavior = smooth && Math.abs(delta) <= height ? 'smooth' : 'auto';
-        (scroller === window ? window : scroller).scrollBy({ top: delta, behavior });
-        if (behavior === 'auto') render();
+        // Rows drawn on the way are measured, which can move row `i`: aim
+        // again until it stays (a jump, not a smooth scroll, only).
+        for (let pass = 0; pass < 4; pass += 1) {
+          const [from, to] = viewport();
+          const height = to - from;
+          // Sticky bars above the list cover its top part: as high as the
+          // list says they are, or a guess.
+          const covered = Math.min(height / 2, coveredBy ? coveredBy() : Math.min(height / 3, 80));
+          if (align === 'nearest' && tops[i] >= from + covered && tops[i + 1] <= to) return;
+          let target;
+          if (align === 'nearest') target = tops[i] < from + covered ? tops[i] - covered : tops[i + 1] - height;
+          else if (align === 'third') target = tops[i] - height / 3;
+          else target = tops[i] - height / 2 + (tops[i + 1] - tops[i]) / 2;
+          const delta = target - from;
+          if (Math.abs(delta) < 1) return;
+          const behavior = smooth && Math.abs(delta) <= height ? 'smooth' : 'auto';
+          (scroller === window ? window : scroller).scrollBy({ top: delta, behavior });
+          if (behavior !== 'auto') return;
+          render();
+        }
       },
     };
   }
+  // </virtual-list>
 
   /**
    * Playback for a virtual list: the report's highlight and veil, and the
    * list following the playhead, drawn by the list itself, since rows out
    * of sight have no element for the report to mark. `inTime()` says whether
    * the list is in time order (sorted otherwise, nothing is marked);
-   * `atOf(item)` is an item's time. Following pauses for a few seconds after
-   * the reader scrolls the box, as the report's own lists do.
+   * `atOf(item)` is an item's time. Once the reader scrolls the box,
+   * following stops until they act on the player again (play, seek, a
+   * step's time), so the list never jumps away from what they are reading.
    */
+  // <follow-playback> (extension/test/follow-playback.test.js)
+  /** What the lists following playback do when the reader acts on the player. */
+  const playerActs = new Set();
+  /** A press on the player or a time that seeks it, or a player key outside the lists and fields. */
+  const actsOnPlayer = (event) => {
+    const target = event.target;
+    if (!target?.closest) return false;
+    // A step in the Steps pane plays the replay from it (report.js).
+    if (event.type === 'pointerdown') return Boolean(target.closest('.media, .seek, .dt-seek, .timeline li[data-at]'));
+    if (target.closest('.media')) return true;
+    if (target.closest('input, textarea, select, [contenteditable="true"], .devtools')) return false;
+    return ['.', ',', 'k', 'j', 'l', 'ArrowLeft', 'ArrowRight'].includes(event.key);
+  };
+  for (const type of ['pointerdown', 'keydown']) {
+    document.addEventListener(type, (event) => {
+      if (actsOnPlayer(event)) for (const act of playerActs) act();
+    }, { capture: true, passive: true });
+  }
   function followPlayback(section, list, atOf, inTime) {
-    const PAUSE_MS = 4000;
     const CHECK_MS = 250;
-    let readerAt = -Infinity;
+    let detached = false;
     let followedAt = -Infinity;
     let firstAt = null;
     let engaged = false;
     let last = -1;
     let times = [];
     let timesOf = null;
+    // The reader takes over: scrolling, a press in the list (a row, an
+    // object opened), or keys that move through it. A row's time seeks the
+    // player instead, and the filters change what is listed, not where.
     const reader = (event) => {
-      if (event.type === 'pointerdown' && event.target.closest('button, input, select, label, a, summary, [role="row"]')) return;
-      if (event.type === 'keydown' && !['PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
-      readerAt = performance.now();
+      if (event.type === 'pointerdown' && event.target.closest('.seek, .dt-seek, .dt-toolbar')) return;
+      if (event.type === 'keydown') {
+        const fromRow = ['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key) && event.target.closest('[role="row"]');
+        if (!fromRow && !['PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
+      }
+      detached = true;
     };
+    // Acting on the player again (playing, seeking, a step, a row's time)
+    // brings following back: told by the press itself, not guessed from
+    // how the time moved.
+    playerActs.add(() => {
+      detached = false;
+    });
     for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) section.addEventListener(type, reader, { passive: true });
     const update = (at, playing) => {
       if (!Number.isFinite(at)) return;
@@ -440,7 +562,7 @@
       const now = performance.now();
       const changed = index !== last;
       last = index;
-      if (section.hidden || index < 0 || now - readerAt < PAUSE_MS) return;
+      if (section.hidden || index < 0 || detached) return;
       if ((changed || (playing && now - followedAt > CHECK_MS)) && !list.inSight(index)) {
         followedAt = now;
         list.scrollToIndex(index, 'third', !matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -448,7 +570,7 @@
         // were (sizes are read after a frame's layout), until it is in sight.
         let tries = 8;
         const settle = () => {
-          if (last !== index || performance.now() - readerAt < PAUSE_MS) return;
+          if (last !== index || detached) return;
           if (!list.inSight(index)) list.scrollToIndex(index, 'third', false);
           if ((tries -= 1) > 0) setTimeout(settle, 40);
         };
@@ -462,6 +584,7 @@
     });
     return { refresh: () => update(window.stepcast?.now() ?? NaN, false) };
   }
+  // </follow-playback>
 
   /** `fn` run once typing pauses, on a list long enough for a filter to be felt. */
   function debounced(fn, size) {
@@ -1203,7 +1326,7 @@
     // Only the rows in sight are in the page (virtualList): sort, filter
     // and search work on the requests, and the list draws what they leave.
     const head = el('div', { class: 'dt-row dt-head', role: 'row', 'aria-rowindex': '1' }, headCells);
-    const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25, active: () => state.selected });
+    const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25, active: () => state.selected, covered: () => toolbar.offsetHeight + head.offsetHeight });
     // A pane narrower than the columns scrolls sideways, as DevTools does:
     // the pane itself, so the bar is at its bottom edge, and the header row
     // (which stays in sight on scrolling down) moves with the rows.
@@ -1213,7 +1336,7 @@
     const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests' }, table);
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
     const split = el('div', { class: 'dt-split' }, list, pane);
-    root.replaceChildren(toolbar, split);
+    root.replaceChildren(el('div', { class: 'dt-toolbar-box' }, toolbar), split);
     // The table's header sticks below the toolbar, whose height varies.
     new ResizeObserver(() => root.style.setProperty('--dt-toolbar-h', `${toolbar.offsetHeight}px`)).observe(toolbar);
 
@@ -1358,8 +1481,11 @@
     new ResizeObserver(() => {
       // Beside the player, or widened under it, the panel has the window's
       // height and its pane scrolls (templates/report.html).
+      // Narrower, the list has a box as high as the window (panels.css).
+      const bound = parseFloat(getComputedStyle(paneBox).maxHeight);
       const scrolls = paneBox.matches('.with-media > .devtools > .panel') && matchMedia('(min-width: 1100px)').matches && paneBox.clientHeight > 0;
       if (scrolls) root.style.setProperty('--dt-view-h', `${paneBox.clientHeight}px`);
+      else if (bound > 0) root.style.setProperty('--dt-view-h', `${bound}px`);
       else root.style.removeProperty('--dt-view-h');
     }).observe(paneBox);
     // The report marks and follows the rows itself only when they are in the
@@ -1411,6 +1537,13 @@
     // Up and Down step through the rows shown, Home and End go to the ends;
     // the row stepped to has focus (one row of the grid is in the tab order).
     list.addEventListener('keydown', (event) => {
+      // Enter or Space on a row opens its details, as a click does.
+      if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[role="row"]') && event.target.item) {
+        event.preventDefault();
+        if (event.target.item !== state.selected) select(event.target.item);
+        else if (covers()) focusBack();
+        return;
+      }
       const moves = { ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity };
       if (!(event.key in moves) || event.target.closest('input, select, textarea, button, a')) return;
       if (view.length === 0) return;
@@ -1422,7 +1555,9 @@
       select(view[next]);
       rows.scrollToIndex(next, 'nearest');
       rows.render();
-      rows.nodeOf(view[next])?.focus({ preventScroll: true });
+      // Covered by the details, the row is out of sight: focus stays on them.
+      if (covers()) focusBack();
+      else rows.nodeOf(view[next])?.focus({ preventScroll: true });
     });
 
     // Detail pane.
@@ -1440,10 +1575,19 @@
       node.tabIndex = on ? 0 : -1;
     };
 
-    function select(r) {
+    /**
+     * Shows `r`'s details, or none. Opened by the reader (not by the
+     * address), they get a history entry, so Back closes them.
+     */
+    function select(r, { byAddress = false } = {}) {
+      const opening = r && !state.selected;
+      // The reader's choice replaces a request the address pointed to, so
+      // Back or a reload never brings that one back.
+      if (r && !byAddress && /^#(network|(request|console)-\d+)$/.test(location.hash)) setParams({}, true);
       markSelected(state.selected, false);
       state.selected = r;
       if (!r) {
+        openedBy = null;
         pane.hidden = true;
         split.classList.remove('open');
         return;
@@ -1458,6 +1602,105 @@
         setParams({ wsq: '', wsdir: '' });
       }
       drawPane(r);
+      if (byAddress) {
+        openedBy = 'address';
+      } else if (opening) {
+        openedBy = 'reader';
+        try {
+          // Back closes them where the page is, rather than scrolling it.
+          // The browser restores after popstate, with the mode then set, so
+          // it stays manual: the report's own code brings rows into sight.
+          history.scrollRestoration = 'manual';
+          history.pushState({ ...history.state, details: r.row.id }, '', location.href);
+          pushed = true;
+        } catch {
+          // A page that may not change its address: Back leaves it, as before.
+        }
+      } else if (pushed) {
+        // Another row in the same details: a reload shows that one.
+        history.replaceState({ ...history.state, details: r.row.id }, '');
+      }
+      // Covering the list (a narrow panel), the details take the focus from the row under them.
+      if (opening && covers()) focusBack();
+    }
+    /** How the details were opened: by the address (a link) or by the reader, who got a history entry. */
+    let openedBy = null;
+    /** Whether the current history entry is the one the details added. */
+    let pushed = false;
+    /** The next popstate is the details' own entry being left by the page itself: where the page was then. */
+    let ownPop = false;
+    /** Whether the details cover the list: a panel too narrow for both (panels.css, 420 px). */
+    const covers = () => root.clientWidth > 0 && root.clientWidth < 420;
+    const focusBack = () => pane.querySelector('.dt-pane-back')?.focus({ preventScroll: true });
+    // Dragging the divider until the details cover the list: they take the focus from the row under them.
+    let covered = false;
+    new ResizeObserver(() => {
+      const now = covers();
+      if (now && !covered && state.selected && list.contains(document.activeElement)) focusBack();
+      covered = now;
+    }).observe(root);
+    /** Leaves the details' history entry without closing anything (the page went back itself). */
+    const leaveEntry = () => {
+      if (!pushed) return;
+      pushed = false;
+      // A link may have added an entry on top of the details' one meanwhile: that one stays.
+      if (!history.state?.details) return;
+      // Where the page is, put back after the step back: a page opened at a
+      // pane's address (#network) is otherwise scrolled to its top.
+      ownPop = { x: window.scrollX, y: window.scrollY };
+      history.back();
+    };
+    // Back from the details' entry closes them; Back from a link's address
+    // closes the details that link opened. Any other Back is not theirs.
+    const onHistory = () => {
+      if (ownPop) {
+        const { x, y } = ownPop;
+        ownPop = false;
+        window.scrollTo(x, y);
+        return;
+      }
+      if (pushed && !history.state?.details) {
+        pushed = false;
+        if (state.selected) closeDetails(false);
+        return;
+      }
+      if (openedBy === 'address' && state.selected && location.hash !== `#${state.selected.row.id}`) closeDetails(false);
+      // Back onto the details' own entry when they no longer show (a link
+      // was followed from them): they show again, in their pane, rather
+      // than the press doing nothing.
+      const again = typeof history.state?.details === 'string' && !state.selected
+        ? requests.find((x) => x.row.id === history.state.details) : null;
+      if (again) {
+        window.stepcast?.selectPane(paneBox.id);
+        select(again, { byAddress: true });
+        openedBy = 'reader';
+        pushed = true;
+      }
+    };
+    window.addEventListener('popstate', onHistory);
+    window.addEventListener('hashchange', onHistory);
+    // Another pane shown: the details' entry goes, so Back there is not a press that does nothing.
+    new MutationObserver(() => {
+      if (paneBox.hidden) leaveEntry();
+    }).observe(paneBox, { attributes: true, attributeFilter: ['hidden'] });
+
+    /** Closes the details, focus back on the row; `pop` leaves their history entry. */
+    function closeDetails(pop = true) {
+      const r = state.selected;
+      if (!r) return;
+      select(null);
+      // A request the address pointed to stays closed after a reload or Back.
+      if (location.hash === `#${r.row.id}`) setParams({}, true);
+      const i = rows.indexOf(r);
+      rows.scrollToIndex(i, 'nearest');
+      rows.render();
+      // The row, or when a filter hid it meanwhile, the row in the tab order: focus stays in the list.
+      const node = rows.nodeOf(r) ?? list.querySelector('[role="row"][tabindex="0"]');
+      if (node) {
+        node.tabIndex = 0;
+        node.focus({ preventScroll: true });
+      }
+      if (pop) leaveEntry();
     }
 
     function drawPane(r) {
@@ -1491,42 +1734,41 @@
         tabs.querySelector('[aria-selected="true"]').focus();
         event.preventDefault();
       });
-      const close = el('button', { type: 'button', class: 'button ghost sm icon-only', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'));
-      close.addEventListener('click', () => {
-        select(null);
-        const i = rows.indexOf(r);
-        rows.scrollToIndex(i, 'nearest');
-        rows.render();
-        // The row, or when a filter hid it meanwhile, the row in the tab order: focus stays in the list.
-        const node = rows.nodeOf(r) ?? list.querySelector('[role="row"][tabindex="0"]');
-        if (node) {
-          node.tabIndex = 0;
-          node.focus({ preventScroll: true });
-        }
-      });
+      // A close button at the right end beside the table; a back arrow,
+      // first in the head and in the tab order, when the details cover it
+      // (panels.css shows one of them).
+      const close = el('button', { type: 'button', class: 'button ghost sm icon-only dt-pane-close', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'));
+      const back = el('button', { type: 'button', class: 'button ghost sm icon-only dt-pane-back', 'aria-label': 'Back to the requests', title: 'Back (Esc)' }, icon('arrow-back'));
+      close.addEventListener('click', () => closeDetails());
+      back.addEventListener('click', () => closeDetails());
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
         // A socket open before the recording has no address to copy.
         r.address ? action('link', 'Copy URL', r.address, 'URL copied') : null,
         !r.address ? null : el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
         entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
-        entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null,
-        close);
+        entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null);
       const status = row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : row.state;
       pane.replaceChildren(
         el('div', { class: 'dt-pane-head' },
+          back,
           el('div', { class: 'dt-pane-title', title: r.address || r.name }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
-          actions),
+          actions,
+          close),
         tabs, body);
       // A tab this request has not (a socket's messages, a request's body): the one in its place.
       if (!paneTabs.some(([key]) => key === state.tab)) state.tab = state.tab === 'payload' || state.tab === 'response' ? (r.row.cat === 'ws' ? 'messages' : 'headers') : state.tab === 'messages' ? 'response' : 'headers';
       show(state.tab);
     }
 
-    pane.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && state.selected) {
-        pane.querySelector('.dt-actions button[aria-label^="Close"]')?.click();
-      }
+    // Esc closes the details from anywhere in the pane: the list (a clicked
+    // row keeps focus), the details, the filters, or the pane itself after a
+    // click on something that takes no focus. A search box with text in it
+    // clears itself first.
+    paneBox.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !state.selected) return;
+      if (event.target.matches?.('input[type="search"]') && event.target.value !== '') return;
+      closeDetails();
     });
 
     function section(title, children, { open = true, copyText } = {}) {
@@ -1705,6 +1947,21 @@
         paint();
       };
       list.addEventListener('scroll', paint, { passive: true });
+      // Printing: every message, one after another (panels.css); back after.
+      const printAll = (on) => {
+        if (!list.isConnected) {
+          window.removeEventListener('beforeprint', onBefore);
+          window.removeEventListener('afterprint', onAfter);
+          return;
+        }
+        list.classList.toggle('printing', on);
+        if (on) space.replaceChildren(...view.map((m, i) => rowNode(m, i)));
+        else paint();
+      };
+      const onBefore = () => printAll(true);
+      const onAfter = () => printAll(false);
+      window.addEventListener('beforeprint', onBefore);
+      window.addEventListener('afterprint', onAfter);
       list.addEventListener('keydown', (event) => {
         const page = Math.max(1, Math.floor(list.clientHeight / WS_ROW) - 1);
         const moves = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
@@ -1797,6 +2054,15 @@
     showFilters();
     apply();
     playback = followPlayback(paneBox, rows, (r) => r.row.at, () => state.sort === 'at' && !state.desc);
+    // A reload on the details' own entry shows them again, and Back still closes them.
+    const reopened = typeof history.state?.details === 'string' && !/^#request-\d+$/.test(location.hash)
+      ? requests.find((x) => x.row.id === history.state.details) : null;
+    if (reopened) {
+      select(reopened, { byAddress: true });
+      openedBy = 'reader';
+      pushed = true;
+      history.scrollRestoration = 'manual';
+    }
     return {
       reveal(id) {
         const r = requests.find((x) => x.row.id === id);
@@ -1811,7 +2077,8 @@
           showFilters();
           apply();
         }
-        select(r);
+        select(r, { byAddress: true });
+        bringIntoView(paneBox);
         rows.scrollToIndex(rows.indexOf(r), 'center');
         rows.render();
         return true;
@@ -1879,9 +2146,9 @@
       arg.preview.overflow ? el('caption', { class: 'dt-note', text: 'More rows were not recorded.' }) : null);
   }
 
-  /** A level's mark: an icon for errors, warnings and info, a dot for the rest. */
+  /** A level's mark: an icon for errors, warnings, info and debug, a dot for logs. */
   function glyph(level, label) {
-    const name = { error: 'error', warning: 'warning', info: 'info' }[level];
+    const name = { error: 'error', warning: 'warning', info: 'info', debug: 'bug' }[level];
     const props = label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': 'true' };
     if (name) return el('span', { ...props, class: `icon i-${name} dt-glyph-icon ${level}` });
     return el('span', { ...props, class: `dt-glyph ${level}` });
@@ -1895,10 +2162,11 @@
   const CONTEXT = [['page', 'Page navigations'], ['failed', 'Network errors'], ['activity', 'User activity']];
   const CONTEXT_DEFAULT = 'failed';
 
-  /** The chips the address's ?context= turns on: the default when it says nothing. */
+  /** The chips the address's ?context= turns on: the default when it says nothing, or nothing it knows. */
   function contextKinds(value) {
-    if (value === '') return new Set([CONTEXT_DEFAULT]);
-    return new Set(value.split(',').filter((key) => CONTEXT.some(([k]) => k === key)));
+    if (value === 'none') return new Set();
+    const kinds = new Set(value.split(',').filter((key) => CONTEXT.some(([k]) => k === key)));
+    return kinds.size ? kinds : new Set([CONTEXT_DEFAULT]);
   }
 
   /** The ?context= value for the chips on: empty for the default, `none` for none. */
@@ -1910,6 +2178,18 @@
 
   /** The chip an event comes under: the video's start goes with the steps. */
   const chipOf = (event) => (event.kind === 'video' ? 'activity' : event.kind);
+
+  /**
+   * Whether a console message only says again what failed requests' rows
+   * show: Chrome's network message ("Failed to load resource"), not a
+   * problem of the page's, every repeat of it naming a request whose row is
+   * in the list (`shownRequests`), while no search runs (a search finds it).
+   */
+  function repeatsFailedRows(group, shownRequests, query) {
+    const { row } = group;
+    if (query !== '' || row.source !== 'network' || row.problem) return false;
+    return group.repeats.every((r) => r.request && shownRequests.has(r.request));
+  }
 
   /** Two lists, each in time order by `atOf`, as one; at the same moment `b`'s come first. */
   function mergeByTime(a, b, atOf) {
@@ -1923,6 +2203,20 @@
     return out;
   }
   // </console-context>
+
+  // <fit-chips> (extension/test/fit-chips.test.js)
+  /** Names, else names closer together, else icons, else more lines: whichever first fits the row's width. */
+  function fitChips(row) {
+    row.classList.remove('compact', 'icons', 'wrap');
+    if (row.scrollWidth <= row.clientWidth) return 'names';
+    row.classList.add('compact');
+    if (row.scrollWidth <= row.clientWidth) return 'compact';
+    row.classList.add('icons');
+    if (row.scrollWidth <= row.clientWidth) return 'icons';
+    row.classList.add('wrap');
+    return 'wrap';
+  }
+  // </fit-chips>
 
   /** An event's mark: how the page changed, what the person did. */
   function eventIcon(event) {
@@ -1965,7 +2259,7 @@
     // The filters the address asks for, of those that apply.
     const state = { levels: new Set(param('level').split(',').filter((key) => counts[key] > 0)), query: param('messages'), context: contextKinds(param('context')) };
 
-    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages', value: state.query || null });
+    const search = el('input', { type: 'search', class: 'dt-input dt-input-bare', placeholder: 'Filter', title: 'By message, source or stack', 'aria-label': 'Filter console messages', value: state.query || null });
     // Only the levels this session has.
     const chips = LEVELS.filter(([key]) => counts[key] > 0).map(([key, label]) => el('button', {
       type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': String(state.levels.has(key)),
@@ -1976,11 +2270,36 @@
       type: 'button', class: 'dt-chip', 'data-context': key, 'aria-pressed': String(state.context.has(key)), title: `Show ${label.toLowerCase()} among the messages`,
     }, el('span', { class: `icon ${CONTEXT_ICONS[key]} dt-glyph-icon`, 'aria-hidden': 'true' }), el('span', { class: 'dt-chip-label', text: label })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
-    const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips),
-      contextChips.length ? el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Show among the messages' }, contextChips) : null, shown);
+    // As the Network pane's: a grey band with the search, then a row with
+    // what to mix in on the left and the levels on the right.
+    const band = el('div', { class: 'dt-band' },
+      el('span', { class: 'icon i-search dt-band-icon', 'aria-hidden': 'true' }),
+      search,
+      shown);
+    const chipRow = chips.length || contextChips.length ? el('div', { class: 'dt-chip-row' },
+      contextChips.length ? el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Show among the messages' }, contextChips) : null,
+      chips.length ? el('div', { class: 'dt-chips dt-levels', role: 'group', 'aria-label': 'Levels' }, chips) : null) : null;
+    const toolbar = el('div', { class: 'dt-toolbar dt-toolbar-stack' }, band, chipRow);
+    // The chips with their names when they fit on one line, their icons
+    // when only those fit, and on more lines when not even those do: no
+    // chip is ever out of sight. Measured when the pane's width changes.
+    // Measured at the next frame, not in the observer's callback: wrapping
+    // changes the height of the box it watches.
+    let chipWidth = -1;
+    let chipFrame = 0;
+    if (chipRow) {
+      new ResizeObserver(() => {
+        if (root.clientWidth === chipWidth || root.clientWidth === 0 || chipFrame) return;
+        chipFrame = requestAnimationFrame(() => {
+          chipFrame = 0;
+          chipWidth = root.clientWidth;
+          fitChips(chipRow);
+        });
+      }).observe(root);
+    }
     // Only the messages in sight are in the page; heights are measured, as
     // a message can be several lines, and grows when an object or stack opens.
-    const messages = virtualList({ build: (group) => (group.event ? buildEvent(group) : buildEntry(group)), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected, active: () => all.find((g) => g.selected) ?? null });
+    const messages = virtualList({ build: (group) => (group.event ? buildEvent(group) : buildEntry(group)), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected, active: () => all.find((g) => g.selected) ?? null, covered: () => toolbar.offsetHeight });
     const log = el('div', { class: 'dt-log', role: 'grid', 'aria-label': 'Console messages', 'aria-readonly': 'true' }, messages.element);
     root.replaceChildren(toolbar, log);
     const byId = new Map();
@@ -2027,8 +2346,8 @@
         'data-depth': row.depth,
         style: row.depth ? `--depth:${row.depth}` : null,
       },
-      el('span', { role: 'gridcell', class: 'dt-cell' }, levelOf(row) ? glyph(row.level, LEVEL_NAMES[row.level] ?? row.level) : el('span', { role: 'img', 'aria-label': 'Failed request', class: 'icon i-cloud-off dt-glyph-icon request-failed' })),
       el('span', { role: 'gridcell', class: 'dt-cell' }, timeButton(row.at)),
+      el('span', { role: 'gridcell', class: 'dt-cell' }, levelOf(row) ? glyph(row.level, LEVEL_NAMES[row.level] ?? row.level) : el('span', { role: 'img', 'aria-label': 'Failed request', class: 'icon i-cloud-off dt-glyph-icon request-failed' })),
       el('div', { class: 'dt-entry-main', role: 'gridcell' },
         el('div', { class: 'dt-entry-line' },
           group.repeats.length > 1 ? el('span', { class: 'dt-repeat num', title: `Logged ${group.repeats.length} times in a row, from ${clock(row.at)} to ${clock(group.repeats[group.repeats.length - 1].at)}`, text: String(group.repeats.length) }) : null,
@@ -2082,8 +2401,8 @@
         'data-at': event.at,
         role: 'row',
       },
-      el('span', { role: 'gridcell', class: 'dt-cell' }, el('span', { role: 'img', 'aria-label': EVENT_NAMES[event.kind] ?? event.kind, class: `icon ${eventIcon(event)} dt-glyph-icon event-${event.kind}` })),
       el('span', { role: 'gridcell', class: 'dt-cell' }, timeButton(event.at)),
+      el('span', { role: 'gridcell', class: 'dt-cell' }, el('span', { role: 'img', 'aria-label': EVENT_NAMES[event.kind] ?? event.kind, class: `icon ${eventIcon(event)} dt-glyph-icon event-${event.kind}` })),
       el('div', { class: 'dt-entry-main', role: 'gridcell' }, el('div', { class: 'dt-entry-line' }, el('div', { class: 'dt-msg' }, masked(event.text)))),
       el('div', { class: 'dt-entry-side', role: 'gridcell' },
         event.request ? el('a', { class: 'jump dt-loc', href: `#${event.request}`, title: 'Show the request in Network' }, 'Show request') : null));
@@ -2121,21 +2440,27 @@
     const apply = (byUser = false) => {
       const q = state.query.trim().toLowerCase();
       let count = 0;
+      let total = rows.length;
       const list = [];
       // Closed groups hide what is nested deeper than them, until a message at their depth or above.
       let hiddenBelow = Infinity;
-      const failedOn = state.context.has('failed');
+      const shownRequests = state.context.has('failed') ? failedShown : new Set();
       for (const group of all) {
         // An event shows with its chip, whatever the levels, and leaves the
-        // console's groups be.
+        // console's groups be; with its chip on it counts among the rows.
         if (group.event) {
-          if (state.context.has(chipOf(group.event)) && (q === '' || haystack(group).includes(q))) list.push(group);
+          if (!state.context.has(chipOf(group.event))) continue;
+          total += 1;
+          if (q === '' || haystack(group).includes(q)) {
+            list.push(group);
+            count += 1;
+          }
           continue;
         }
         const { row } = group;
         if (row.depth <= hiddenBelow) hiddenBelow = Infinity;
         const inClosed = row.depth > hiddenBelow;
-        const repeated = failedOn && row.request && !row.problem && failedShown.has(row.request);
+        const repeated = repeatsFailedRows(group, shownRequests, q);
         const show = !inClosed && !repeated && (state.levels.size === 0 || state.levels.has(levelOf(row))) && (q === '' || haystack(group).includes(q));
         if (show) {
           list.push(group);
@@ -2144,10 +2469,9 @@
         if ((group.open === false) && hiddenBelow === Infinity && !inClosed) hiddenBelow = row.depth;
       }
       view = list;
-      const total = rows.length;
       // A count only when it says something: a filter is on, or the list is cut short.
       const filtered = state.levels.size > 0 || q !== '';
-      shown.textContent = filtered ? `Showing ${num(count)} of ${num(total)}` : data.total > total ? `Listing ${num(total)} of ${num(data.total)}` : '';
+      shown.textContent = filtered ? `Showing ${num(count)} of ${num(total)}` : data.total > rows.length ? `Listing ${num(rows.length)} of ${num(data.total)}` : '';
       saveParams(byUser);
       messages.setItems(view);
       playback?.refresh();
@@ -2158,8 +2482,11 @@
     new ResizeObserver(() => {
       // Beside the player, or widened under it, the panel has the window's
       // height and its pane scrolls (templates/report.html).
+      // Narrower, the list has a box as high as the window (panels.css).
+      const bound = parseFloat(getComputedStyle(paneBox).maxHeight);
       const scrolls = paneBox.matches('.with-media > .devtools > .panel') && matchMedia('(min-width: 1100px)').matches && paneBox.clientHeight > 0;
       if (scrolls) root.style.setProperty('--dt-view-h', `${paneBox.clientHeight}px`);
+      else if (bound > 0) root.style.setProperty('--dt-view-h', `${bound}px`);
       else root.style.removeProperty('--dt-view-h');
     }).observe(paneBox);
     const registerRows = () => window.stepcast?.registerPanel(paneBox.id, paneBox, []);
@@ -2241,6 +2568,7 @@
           for (const c of contextChips) c.setAttribute('aria-pressed', String(state.context.has(c.dataset.context)));
           apply();
         }
+        bringIntoView(paneBox);
         choose(group, 'center');
         return true;
       },

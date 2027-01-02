@@ -1,6 +1,6 @@
   /* ── Network and console panels (templates/panels.js). They size to the
      element they are drawn into, so they work full width or docked. ── */
-  .dt-root { --dt-top: var(--nav-h, 0px); container-type: inline-size; font-size: 13px; line-height: 18px; }
+  .dt-root { --dt-top: var(--nav-h, 0px); --dt-min-w: 880px; container: dt-root / inline-size; font-size: 13px; line-height: 18px; }
   /* Beside the player the pane itself scrolls; below the page's bar otherwise. */
   .with-media > .devtools .dt-root { --dt-top: 0px; }
   /* Wide: one line, the search giving way first. Beside the player: the
@@ -63,16 +63,24 @@
   /* Number, kind, Name, Method, Status, Domain, Type, Size, Time,
      Waterfall: every column at every width; a narrow pane scrolls the
      table sideways. */
-  .dt-table { --dt-cols: 56px 28px minmax(180px, 1fr) 76px 64px minmax(120px, 180px) 80px 72px 64px minmax(140px, 16%); --dt-min-w: 880px; }
+  .dt-table { --dt-cols: 56px 28px minmax(180px, 1fr) 76px 64px minmax(120px, 180px) 80px 72px 64px minmax(140px, 16%); }
   .dt-head-box { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; background: var(--color-surface-container-low); }
   .dt-table .dt-row, .dt-table .dt-vspace { min-width: var(--dt-min-w); }
-  /* The pane scrolls sideways (the table is wider): the filters stay put. */
-  .dt-toolbar { left: 0; }
+  /* The pane scrolls sideways (the table is wider): the filters stay put.
+     Their box is as wide as the table, so the toolbar, as wide as the pane
+     (100cqw), can stick at the left edge however far the table scrolls. */
+  .dt-toolbar-box { position: sticky; top: var(--dt-top); z-index: 3; }
+  .dt-root:has(> .dt-split:not(.open)) > .dt-toolbar-box { width: max(100%, var(--dt-min-w)); }
+  .dt-toolbar-box > .dt-toolbar { position: sticky; top: auto; left: 0; width: 100cqw; }
   /* With the details open, the number and the name only, beside them. */
   .dt-split.open .dt-table { --dt-cols: 56px 28px minmax(0, 1fr); --dt-min-w: 0px; }
   .dt-split.open :is(.dt-col-method, .dt-col-status, .dt-col-domain, .dt-col-type, .dt-col-size, .dt-col-duration, .dt-col-waterfall) { display: none; }
-  @container (min-width: 560px) {
-    .dt-split.open .dt-pane { width: min(560px, calc(100% - 220px)); }
+  /* A narrow panel (a phone, the divider dragged far): the details cover
+     the list, with a back arrow at the top left. Wider, they leave the
+     number and the start of the name in sight beside them. */
+  .dt-split.open .dt-pane { width: 100%; }
+  @container dt-root (min-width: 420px) {
+    .dt-split.open .dt-pane { width: clamp(280px, calc(100% - 220px), 560px); }
   }
   .dt-row { display: grid; grid-template-columns: var(--dt-cols); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-row[hidden] { display: none; }
@@ -94,6 +102,13 @@
   .dt-vspace { position: relative; contain: layout style; }
   .dt-vspace > .dt-row, .dt-vspace > .dt-entry { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
   .dt-vspace > .sync-current, .dt-vspace > .sync-veil { right: 0; }
+  /* Printing (panels.js printAll): every row, one after another. */
+  .dt-vspace.printing { height: auto !important; }
+  .dt-vspace.printing > .dt-row, .dt-vspace.printing > .dt-entry { position: static; transform: none !important; }
+  .dt-vspace.printing > .sync-current, .dt-vspace.printing > .sync-veil { display: none; }
+  .dt-ws-list.printing { height: auto; overflow: visible; }
+  .dt-ws-list.printing > .dt-ws-space { height: auto !important; }
+  .dt-ws-list.printing > .dt-ws-space > .dt-ws-row { position: static; transform: none !important; }
   .dt-vspace > .dt-row { cursor: pointer; }
   .dt-vspace > .dt-row:focus-visible, .dt-vspace > .dt-entry:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
   .dt-head { font-size: 12px; font-weight: 500; letter-spacing: 0.02em; color: var(--color-on-surface-muted); background: var(--color-surface-container-low); }
@@ -125,7 +140,17 @@
   .dt-pane-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 16px; }
   .dt-pane-title { min-width: 0; flex: 1; }
   .dt-pane-title .dt-name { font-size: 14px; }
-  .dt-actions { display: flex; flex: none; gap: 2px; }
+  .dt-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 2px; }
+  /* Beside the list: a close button at the top right. Covering it: a back
+     arrow at the top left, first in the head and the tab order. */
+  .dt-pane-back { display: none; }
+  @container dt-root (max-width: 419px) {
+    .dt-pane-head { flex-wrap: wrap; row-gap: 4px; }
+    .dt-pane-back { display: inline-flex; }
+    .dt-pane-close { display: none; }
+    .dt-pane-head > .dt-pane-title { flex: 1 1 calc(100% - 48px); }
+    .dt-pane-head > .dt-actions { flex-basis: 100%; margin-left: 0; }
+  }
   .dt-initiator { display: inline-flex; flex-wrap: wrap; gap: 0 8px; }
   .dt-pane-status { display: flex; gap: 8px; font-size: 12px; color: var(--color-on-surface-muted); }
   .dt-pane-status.bad { color: var(--color-error); }
@@ -180,10 +205,10 @@
   /* Console. */
   .dt-log { font: 12px/18px var(--font-mono); }
   .dt-cell { display: flex; align-items: flex-start; min-width: 0; }
-  .dt-entry { display: grid; grid-template-columns: 16px 56px minmax(8em, 1fr) auto; gap: 4px 8px; align-items: start; padding: 6px var(--space-panel-x, 16px) 6px calc(var(--space-panel-x, 16px) + var(--depth, 0) * 16px); border-bottom: 1px solid var(--color-outline-variant); }
+  .dt-entry { display: grid; grid-template-columns: 56px 16px minmax(8em, 1fr) auto; gap: 2px 8px; align-items: start; padding: 3px var(--space-panel-x, 16px) 3px calc(var(--space-panel-x, 16px) + var(--depth, 0) * 16px); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-entry .dt-time { font-family: var(--font-body); font-size: 12px; }
   .dt-entry.level-warning { background: color-mix(in srgb, var(--color-tertiary-container) 70%, transparent); color: var(--color-on-tertiary-container); border-bottom-color: color-mix(in srgb, var(--color-tertiary, #b45309) 25%, transparent); }
-  .dt-entry.level-error { background: var(--problem-fill, var(--color-error-container)); color: var(--color-on-error-container); border-bottom-color: color-mix(in srgb, var(--color-error) 25%, transparent); }
+  .dt-entry.level-error { background: var(--problem-fill, var(--color-error-container)); color: var(--color-error); border-bottom-color: color-mix(in srgb, var(--color-error) 25%, transparent); }
   .dt-entry.level-error .dt-time, .dt-entry.level-warning .dt-time { color: inherit; }
   .dt-entry.level-debug { color: var(--color-on-surface-variant); }
   /* A failed request's console line: plain, the Network pane counts it. */
@@ -215,7 +240,7 @@
   .dt-console-table { border-collapse: collapse; margin: 2px 0; font: inherit; }
   .dt-console-table th, .dt-console-table td { border: 1px solid var(--color-outline-variant); padding: 1px 8px; text-align: left; background: none; font-weight: 400; white-space: nowrap; }
   .dt-console-table th { color: var(--color-on-surface-variant); background: var(--color-surface-container-low); }
-  .dt-entry-side .dt-copy { width: 22px; height: 22px; opacity: 0; }
+  .dt-entry-side .dt-copy { width: 22px; height: 18px; opacity: 0; }
   .dt-entry:hover .dt-entry-side .dt-copy, .dt-entry-side .dt-copy:focus-visible { opacity: 1; }
   .dt-loc { color: var(--color-on-surface-variant); text-decoration: underline dotted; text-underline-offset: 3px; white-space: nowrap; }
   .dt-badge { height: 18px; padding: 0 8px; border-radius: var(--radius-full, 999px); background: var(--color-surface-container-high); color: var(--color-on-surface-variant); line-height: 18px; }
@@ -243,6 +268,7 @@
   .dt-glyph-icon.error { color: var(--color-error); }
   .dt-glyph-icon.warning { color: var(--color-tertiary, #b45309); }
   .dt-glyph-icon.info { color: light-dark(#1a5fb4, #9cb6f5); }
+  .dt-glyph-icon.debug { color: var(--color-on-surface-muted); }
   .dt-chip .dt-glyph-icon { margin-top: 0; font-size: 15px; }
   .dt-toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 8px); max-width: min(560px, 90vw); padding: 10px 16px; border-radius: var(--radius-md); background: var(--color-inverse-surface, #121212); color: var(--color-inverse-on-surface, #f4f3ef); box-shadow: var(--shadow-2, 0 4px 12px rgba(0, 0, 0, 0.2)); opacity: 0; pointer-events: none; transition: opacity 150ms, transform 150ms; z-index: 10; }
   .dt-toast.shown { opacity: 1; transform: translate(-50%, 0); }
@@ -273,7 +299,10 @@
   .dt-toolbar-stack .dt-chip[data-type="all"]::after { content: ""; position: absolute; right: -9px; top: 4px; bottom: 4px; width: 1px; background: var(--color-outline-variant); }
   @container (max-width: 879px) {
     .dt-band { gap: 8px; padding: 0 8px 0 12px; }
-    .dt-band .dt-shown, .dt-band .dt-har-label { display: none; }
+    /* The count stays announced (visually hidden above), and the network
+       table's header says it; the console has no header, so its band shows it. */
+    .dt-band .dt-har-label { display: none; }
+    .dt-root[data-stepcast-panel="console"] .dt-band .dt-shown { position: static; width: auto; height: auto; overflow: visible; clip-path: none; font-size: 12px; }
     .dt-toolbar-stack > .dt-chips { gap: 6px; padding: 8px 12px; }
     .dt-toolbar .dt-chip { height: 28px; padding: 0 10px; font-size: 13px; }
   }
@@ -286,6 +315,67 @@
   .dt-general, .dt-headers { gap: 0 16px; }
   .dt-general > dt, .dt-general > dd, .dt-headers > dt, .dt-headers > dd { padding: 5px 0; border-top: 1px solid var(--color-outline-variant); }
   .dt-general > dt:first-of-type, .dt-general > dd:first-of-type, .dt-headers > dt:first-of-type, .dt-headers > dd:first-of-type { border-top: 0; }
+
+  /* The console's chip row: what to mix in on the left, the levels on the
+     right. Each mix-in chip has its colour when on: page changes blue,
+     network errors red, the person's steps grey. */
+  .dt-chip-row { display: flex; align-items: center; gap: 16px; padding: 10px 16px; background: var(--color-surface-container); }
+  .dt-chip-row > .dt-chips { display: flex; flex: none; flex-wrap: nowrap; gap: 8px; }
+  /* Names when they fit, icons when only those do, more lines when not
+     even those (panels.js fitChips); the names stay for screen readers and
+     in each chip's tooltip. */
+  .dt-toolbar .dt-chip-row .dt-chip-label { display: inline; }
+  .dt-chip-row.compact { gap: 10px; }
+  .dt-chip-row.compact > .dt-chips { gap: 4px; }
+  .dt-toolbar .dt-chip-row.compact .dt-chip { gap: 4px; padding: 0 8px; }
+  .dt-toolbar .dt-chip-row.icons .dt-chip { position: relative; padding: 0 9px; }
+  .dt-toolbar .dt-chip-row.icons .dt-chip-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .dt-chip-row.wrap, .dt-chip-row.wrap > .dt-chips { flex-wrap: wrap; flex-shrink: 1; row-gap: 6px; }
+  .dt-chip-row > .dt-levels { margin-left: auto; }
+  .dt-toolbar .dt-chip[data-context] .dt-glyph-icon { color: var(--color-on-surface-muted); }
+  .dt-toolbar .dt-chip[data-context="page"][aria-pressed="true"] { color: light-dark(#1a5fb4, #9cb6f5); background: light-dark(#dbeafe, color-mix(in srgb, #9cb6f5 18%, transparent)); }
+  .dt-toolbar .dt-chip[data-context="failed"][aria-pressed="true"] { color: var(--color-on-error-container); background: var(--color-error-container); }
+  .dt-toolbar .dt-chip[data-context="activity"][aria-pressed="true"] { color: var(--color-on-surface); background: light-dark(#d1d5db, var(--color-surface-container-highest)); }
+  .dt-toolbar .dt-chip[data-context="failed"][aria-pressed="true"] .dt-glyph-icon { color: var(--color-error); }
+  @container (max-width: 879px) {
+    .dt-chip-row { gap: 12px; padding: 8px 12px; }
+    .dt-chip-row > .dt-chips { gap: 6px; }
+  }
+  /* A narrow details pane: the copy buttons under the name, the tabs closer. */
+  .dt-pane { container: dt-pane / inline-size; }
+  .dt-pane-status > * { white-space: nowrap; }
+  @container dt-pane (max-width: 399px) {
+    .dt-pane-head { flex-wrap: wrap; row-gap: 4px; }
+    /* The name and the close button on the first line, at its right end;
+       the copy buttons on the next. */
+    .dt-pane-title { flex: 1 1 calc(100% - 44px); }
+    .dt-pane-close { order: 1; }
+    .dt-actions { order: 2; flex-basis: 100%; justify-content: flex-end; }
+    .dt-tabs { flex-wrap: wrap; gap: 0 12px; padding: 0 12px; }
+    .dt-tab { flex: none; }
+  }
+  /* Below 1100 px the page scrolls, not the pane: the request and message
+     lists get a box as high as the window under the pane tabs, so their
+     filters and the sideways scrollbar stay in sight (panels.js sets the
+     details' height from it). */
+  @media screen and (max-width: 1099px) {
+    :root.scripted .devtools > .panel:has(> .dt-root[data-stepcast-panel]) { max-height: calc(100vh - var(--panel-header-h, 52px)); }
+    :root.scripted .devtools > .panel > .dt-root[data-stepcast-panel] { --dt-top: 0px; }
+  }
+  /* The console's "Show request" sits on the row's line, as its time does. */
+  .dt-entry-side .jump { margin-top: 0; }
+  /* A very narrow panel (a 320 px phone): the search on its own line, the
+     checkboxes and the download under it, rather than past the edge. */
+  @container dt-root (max-width: 359px) {
+    .dt-band { flex-wrap: wrap; row-gap: 0; padding-block: 4px; }
+    .dt-band .dt-input-bare { flex-basis: calc(100% - 40px); }
+  }
+  /* A narrow console: the source and Show request on their own line under
+     the message, rather than squeezed beside it. */
+  @container dt-root (max-width: 419px) {
+    .dt-entry { grid-template-columns: 56px 16px minmax(0, 1fr); }
+    .dt-entry > .dt-entry-side { grid-column: 3; max-width: 100%; justify-self: start; }
+  }
   /* A WebSocket's Messages tab: the filters, the list (an arrow up for a
      message sent, down for one received), and the chosen message below. */
   .dt-ws-bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 0 8px; padding-block: 4px; background: var(--color-surface-container); }
