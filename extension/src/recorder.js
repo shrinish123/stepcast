@@ -572,6 +572,9 @@ const NO_SCREENCAST =
  * a screenshot taken late would show the next step's page.
  */
 const STEP_CLASSIFY_MS = 150;
+/** The hidden values a recording carries from page to page, and characters of each, at most. */
+const MAX_TYPED_KEPT = 100;
+const MAX_TYPED_VALUE = 20000;
 /** How long a classify request waits for the host's answer; FieldMask gives up sooner. */
 const CLASSIFY_WAIT_MS = 5000;
 const SCREENCAST_LOST = 'Chrome cut off the debugger, which films the video of a recording an agent starts';
@@ -2215,6 +2218,28 @@ export class Recorder {
     // As in onStep, so a redirect still to come is told from a frame's request.
     if (session.topFrame === null && !session.debuggerFree) this.findTopFrame(session);
     session.settler.step(step);
+  }
+
+  /**
+   * Hidden values typed on a page of `tabId` (see content/steps.js), kept in
+   * memory for the next one until the recording ends; the host is not told.
+   */
+  onTyped(tabId, values) {
+    const session = this.sessions.get(tabId);
+    if (!session || !Array.isArray(values)) return;
+    session.typed ??= new Set();
+    for (const value of values) {
+      if (typeof value !== 'string') continue;
+      session.typed.delete(value);
+      session.typed.add(value.slice(0, MAX_TYPED_VALUE));
+      if (session.typed.size > MAX_TYPED_KEPT) session.typed.delete(session.typed.values().next().value);
+    }
+  }
+
+  /** What onTyped kept for the recording of `tabId`. */
+  typedOn(tabId) {
+    const typed = this.sessions.get(tabId)?.typed;
+    return typed ? [...typed] : [];
   }
 
   /** A document committed in a tab (chrome.webNavigation): how it came, for the page-change step of a recorded tab's page. */

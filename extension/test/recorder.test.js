@@ -3040,7 +3040,7 @@ test('a page change is a step of its own, sent with its screenshot once the page
   assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/projects/123?tab=runs', 'open']]);
   const step = host.sent.find((m) => m.type === 'step');
   assert.equal(step.t, t);
-  assert.deepEqual(step.element, { tag: '', role: '', name: '', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
+  assert.deepEqual(step.element, { tag: '', role: '', name: '', context: '', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
   assert.deepEqual(stepShots(host)[0].wait, { step: t, ms: NETWORK_QUIET_MS, outcome: 'settled' });
   assert.equal(stepShots(host)[0].label, 'after navigate');
   await recorder.stopAll();

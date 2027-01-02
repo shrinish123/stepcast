@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 10;
+export const PROTOCOL = 11;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate']);
 
@@ -34,7 +34,7 @@ export const NAVIGATIONS = Object.freeze(['open', 'back', 'forward', 'reload']);
 export const NAVIGATION_SOURCES = Object.freeze(['typed', 'link', 'form', 'bookmark', 'redirect', 'reload', 'back-forward']);
 
 /** The fields of `Element` in src/protocol.rs, all strings. */
-export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'testidAttr', 'id', 'inputType', 'placeholder']);
+export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'context', 'testid', 'testidAttr', 'id', 'inputType', 'placeholder']);
 
 const text = (value) => (typeof value === 'string' ? value : '');
 

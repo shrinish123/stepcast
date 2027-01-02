@@ -1065,6 +1065,7 @@ fn redact_step(
         tag: text(element.tag),
         role: text(element.role),
         name: text(element.name),
+        context: text(element.context),
         testid: text(element.testid),
         testid_attr: text(element.testid_attr),
         id: text(element.id),

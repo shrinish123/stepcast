@@ -389,6 +389,9 @@ pub struct Totals {
 /// Something that happened, in time order. Errors and failed requests point
 /// into [`Recording::console`] and [`Recording::requests`].
 #[derive(Debug, Clone, PartialEq)]
+// A step is by far the largest, and nearly every entry: boxing its element
+// would cost an allocation a step to save nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Entry {
     Step {
         at: Millis,
@@ -2044,6 +2047,7 @@ fn clip_element(element: &Element) -> Element {
         tag: clip(&element.tag),
         role: clip(&element.role),
         name: clip(&element.name),
+        context: clip(&element.context),
         testid: clip(&element.testid),
         testid_attr: clip(&element.testid_attr),
         id: clip(&element.id),

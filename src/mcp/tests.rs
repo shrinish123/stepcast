@@ -1459,6 +1459,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
                 tag: long.clone(),
                 role: long.clone(),
                 name: long.clone(),
+                context: String::new(),
                 testid: long.clone(),
                 testid_attr: long.clone(),
                 id: long.clone(),

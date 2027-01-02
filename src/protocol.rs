@@ -55,8 +55,9 @@ pub type RequestId = u64;
 /// `custom` reports of the page's own logs and events (which the extension
 /// sends on as `Runtime.consoleAPICalled` events marked `stepcast.custom`),
 /// the `posts` question their content script asks, and `ordinal` to a
-/// step's element.
-pub const PROTOCOL: u32 = 10;
+/// step's element; 11 added `context` to
+/// it.
+pub const PROTOCOL: u32 = 11;
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -754,6 +755,11 @@ pub struct Element {
     /// Accessible name: aria-label, label text, button text or placeholder.
     #[serde(deserialize_with = "null_as_default")]
     pub name: String,
+    /// For an element with no [`Self::name`], where it is ("in Main
+    /// navigation"). Words about the element, not its name: no locator uses
+    /// it. Empty from an extension older than protocol 10.
+    #[serde(deserialize_with = "null_as_default")]
+    pub context: String,
     #[serde(deserialize_with = "null_as_default")]
     pub testid: String,
     /// The attribute [`Self::testid`] came from, `data-testid` or

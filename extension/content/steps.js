@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 10;
+  const PROTOCOL = 11;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -71,7 +71,8 @@
     attr: (el, name) => el.getAttribute?.(name) ?? '',
     clip: (text, max = 80) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max),
     inputType: (el) => (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(el.tagName) && typeof el.type === 'string' ? el.type.toLowerCase() : ''),
-    accessibleName: () => '',
+    stepName: () => '',
+    stepContext: () => '',
     editingHost(el) {
       if (!el?.isContentEditable) return null;
       let host = el;
@@ -92,7 +93,7 @@
   // The page's own logs and events, heard by content/custom-log.js. (A page's
   // element of that name is no such thing: see __stepcast above.)
   const posts = typeof globalThis.__stepcastPosts?.arm === 'function' ? globalThis.__stepcastPosts : null;
-  const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
+  const { attr, clip, inputType, stepName, stepContext, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
 
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
@@ -100,6 +101,9 @@
   // is reported when the person leaves it, sends it (a chat box cleared after
   // Enter), acts elsewhere, leaves the page, or pauses this long.
   const EDIT_PAUSE_MS = 1500;
+  // How long a click on blank space waits for the page to change: a render
+  // that follows a request is its effect too.
+  const BLANK_CLICK_MS = 5000;
   // How long a disarm waits for the worker to answer what was sent before it.
   const FLUSH_WAIT_MS = 1000;
 
@@ -128,6 +132,274 @@
     return '';
   }
 
+  // A step never says what its field's input step masks: the value of a field
+  // that is secret (content/fields.js), and what the host masks in any other
+  // by its shape. A page copies what is typed into captions, attributes and
+  // previews, which no rule about where a name comes from can tell from its
+  // own words, so such a value is kept here and a step's strings are compared
+  // with it. Anything an input step shows (a search, a comment, a name, an
+  // email address) is there for all to read, and is not looked for. Values
+  // are kept as they are typed (and as fields come into the page), for the
+  // recording's life: the next page of the tab is given them by the worker.
+  // They are never sent to the host.
+
+  /** The shortest value looked for. */
+  const MIN_TYPED = 3;
+  /** A part of a hidden value this long is it; one with a digit in it, this long; a secret's digits, this long. */
+  const LETTER_RUN = 6;
+  const MIXED_RUN = 4;
+  const SECRET_DIGIT_RUN = 3;
+  /** Past values kept at most, and characters of each value. */
+  const MAX_PAST_VALUES = 500;
+  const MAX_TYPED_LENGTH = 20000;
+  /** Values carried to the next page at most. */
+  const MAX_CARRIED = 100;
+  /** Inputs whose value is not typed text. */
+  const NOT_TYPED = new Set([
+    'button', 'submit', 'reset', 'checkbox', 'radio', 'hidden', 'image', 'range', 'color', 'file',
+    'date', 'time', 'datetime-local', 'month', 'week',
+  ]);
+  /**
+   * What the host masks in the value of any field (src/redact/rules.rs), each
+   * match's first group being the secret: a token by its own shape, and a
+   * value written after the word that says what it is.
+   */
+  const MASKED_SHAPES = [
+    /(eyJ[\w-]{5,}\.[\w-]*\.[\w-]{5,})/g,
+    /((?:(?:sk|pk|rk)_(?:live|test)_|sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[abpers]-|xapp-|glpat-|npm_|hf_|whsec_|ya29\.|GOCSPX-|sbp_|SG\.)[\w.+/=-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35})/g,
+    /(?:Bearer|bearer|BEARER|Basic|Token|Bot)\s+([\w.~+/=-]{8,})/g,
+    /(-----BEGIN [A-Z ]*PRIVATE KEY[\s\S]*)/g,
+    /\b(?:password|passwd|pwd|secret|token|api[\s_-]?key|pin)\b\s*(?:[:=]|\sis\s)\s*(\S{3,})/gi,
+    /\b(?:otp|one[- ]time (?:password|passcode|code|pin)|verification code|security code|login code|auth(?:entication)? code|upi pin|m-?pin)(?:\s+(?:is|was))?\s*[:=#-]?\s*(\d{4,8})\b/gi,
+    /\b[Aa]adhaa?r(?:\s+(?:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})\b/g,
+    /\b(?:PAN|Pan|pan)(?:\s+(?:no|number|card))?\.?\s*[:#-]?\s*([A-Z]{5}\d{4}[A-Z])\b/g,
+  ];
+  /** Words of a sign-in form's own, which a password often holds too. */
+  const UI_WORDS = /\b(password|passcode|log ?in|sign ?(in|up)|show|hide|forgot|reset|remember|continue|account|email|e-mail|username|submit|confirm|change|verify|search|phone|card|google|apple|facebook)\b/g;
+
+  /** Whether `digits` pass the Luhn check, as a card number does. */
+  function luhn(digits) {
+    let sum = 0;
+    for (let i = 0; i < digits.length; i += 1) {
+      const digit = Number(digits[digits.length - 1 - i]) * (i % 2 === 0 ? 1 : 2);
+      sum += digit > 9 ? digit - 9 : digit;
+    }
+    return sum % 10 === 0;
+  }
+
+  /** The parts of an ordinary field's text that its input step masks. */
+  function maskedParts(text) {
+    // A recording with redaction off masks nothing.
+    if (fields.mode?.showSecrets) return [];
+    const parts = MASKED_SHAPES.flatMap((shape) => [...text.matchAll(shape)].map((match) => match[1]));
+    for (const [number] of text.matchAll(/\b\d(?:[ -]?\d){12,18}\b/g)) {
+      if (luhn(number.replace(/\D/g, ''))) parts.push(number);
+    }
+    return parts;
+  }
+
+  /** Text in one case, with its spaces as one each. */
+  const flat = (text) => text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+  /** And without the spaces and signs a page may split a secret by. */
+  const squash = (text) => flat(text).replace(/[^\p{L}\p{N}]+/gu, '');
+
+  /** The hidden values: what fields hold now, and what no field holds any more. */
+  const current = new Set();
+  const past = new Map();
+  const fieldState = new WeakMap();
+  const secretField = new WeakMap();
+  /** The boxes of a code typed a character each, which stand for one value. */
+  let codeBoxes = [];
+  const code = {};
+
+  const compared = (text) => ({ flat: flat(text), squashed: squash(text) });
+
+  function keepPast(values) {
+    for (const value of values) {
+      past.delete(value.flat);
+      past.set(value.flat, value);
+      if (past.size > MAX_PAST_VALUES) past.delete(past.keys().next().value);
+    }
+  }
+
+  /** Keeps `text` as what `field` holds now; `isSecret()` says whether the whole of it is masked. */
+  function keepValue(field, text, isSecret) {
+    if (typeof text !== 'string') return;
+    const raw = text.slice(0, MAX_TYPED_LENGTH);
+    let state = fieldState.get(field);
+    if (state && current.has(state) && raw === state.raw) return;
+    if (!raw && !state) return;
+    // Asked once, as it reads the field's labels.
+    if (!secretField.has(field)) secretField.set(field, isSecret());
+    const hidden = secretField.get(field) ? [raw].filter(Boolean) : maskedParts(raw);
+    if (!state) {
+      if (hidden.length === 0) return;
+      state = { el: field === code ? null : new WeakRef(field), raw: '', values: [], deleting: false };
+      fieldState.set(field, state);
+      // A page that draws its fields anew, over and over, is pruned as it goes.
+      if (current.size >= MAX_CARRIED) dropGone();
+    }
+    // Typing goes on from the last value. What a field held before it was
+    // cut back, replaced or cleared is kept too.
+    if (!raw.startsWith(state.raw)) {
+      const deleting = state.raw.startsWith(raw);
+      if (!(deleting && state.deleting)) keepPast(state.values);
+      state.deleting = deleting;
+    } else state.deleting = false;
+    state.raw = raw;
+    state.values = hidden.map(compared);
+    current.add(state);
+  }
+
+  /** Lets go of the fields that left the page, keeping what they held. */
+  function dropGone() {
+    for (const state of current) {
+      const el = state.el?.deref();
+      if (state.el && (!el || el.isConnected === false)) {
+        keepPast(state.values);
+        state.raw = '';
+        state.values = [];
+        current.delete(state);
+      }
+    }
+  }
+
+  /** Keeps what `el` holds, if it is a field or an editor. */
+  function noteValue(el) {
+    const host = editingHost(el);
+    if (host) {
+      keepValue(host, host.textContent ?? '', () => isSecretEditor(host));
+      return;
+    }
+    const tag = el?.tagName;
+    if (tag !== 'TEXTAREA' && (tag !== 'INPUT' || NOT_TYPED.has(inputType(el)))) return;
+    // A password field a button turned into text, or one the page marked since.
+    if (fields.secretOnce?.has(el)) secretField.set(el, true);
+    keepValue(el, el.value, () => fields.isSecretField(el));
+    if (attr(el, 'maxlength') !== '1' || !secretField.get(el)) return;
+    codeBoxes = codeBoxes.filter((box) => box.deref()?.isConnected);
+    if (!codeBoxes.some((box) => box.deref() === el)) codeBoxes.push(new WeakRef(el));
+    keepValue(code, codeBoxes.map((box) => box.deref().value).join(''), () => true);
+  }
+
+  /** The shadow roots searched for fields. */
+  let searched = new WeakSet();
+
+  /**
+   * Keeps what the fields in `node` hold, and watches the open shadow roots in
+   * it: at arming for the whole document, then for what is added to it.
+   */
+  function noteFields(node) {
+    noteValue(node);
+    for (const el of node.querySelectorAll?.('input,textarea,[contenteditable]') ?? []) noteValue(el);
+    for (const el of [node, ...(node.querySelectorAll?.('*') ?? [])]) {
+      const root = el.shadowRoot;
+      if (!root || searched.has(root)) continue;
+      searched.add(root);
+      watchFields(root);
+      noteFields(root);
+    }
+  }
+
+  /**
+   * Editors typed in and not read since: an editor's text is read a moment
+   * after it, not at every keystroke, and before anything the person does
+   * that may clear it (Enter, a press of the mouse, leaving it).
+   */
+  const unread = new Set();
+  const EDITOR_READ_MS = 300;
+  let editorRead;
+
+  function noteEditorSoon(host) {
+    unread.add(host);
+    editorRead ??= setTimeout(noteEditors, EDITOR_READ_MS);
+  }
+
+  function noteEditors() {
+    clearTimeout(editorRead);
+    editorRead = undefined;
+    for (const host of unread) noteValue(host);
+    unread.clear();
+  }
+
+  /** Every value to look for. */
+  function hiddenValues() {
+    noteEditors();
+    // A script may have written the focused field since its last event.
+    if (focused) noteValue(focused.el);
+    dropGone();
+    const values = [...past.values()];
+    for (const state of current) values.push(...state.values);
+    return values.filter((value) => value.flat.length >= MIN_TYPED);
+  }
+
+  /** Tells the worker what the next page of the tab must not say either. */
+  function carryHidden() {
+    const values = hiddenValues().slice(-MAX_CARRIED);
+    if (values.length > 0) post({ stepcast: 'typed', values: values.map((value) => value.flat) });
+  }
+
+  /** Takes what the worker carried from the pages before. */
+  function takeCarried(values) {
+    if (Array.isArray(values)) keepPast(values.filter((value) => typeof value === 'string').map(compared));
+  }
+
+  /** Whether `text` holds `value`, or enough of it, however the page split or restyled it. */
+  function repeats(text, value) {
+    // A sign-in form's own words are not the password that holds them.
+    const segments = text.replace(UI_WORDS, '|').split('|').map(squash);
+    const uiOnly = !squash(value.flat.replace(UI_WORDS, ''));
+    if (!uiOnly && (text.includes(value.flat) || (value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed)))) return true;
+    for (const part of segments) {
+      for (let at = 0; at + SECRET_DIGIT_RUN <= part.length; at += 1) {
+        const long = part.slice(at, at + LETTER_RUN);
+        if (long.length === LETTER_RUN && value.squashed.includes(long)) return true;
+        const mixed = part.slice(at, at + MIXED_RUN);
+        if (mixed.length === MIXED_RUN && /\d/.test(mixed) && value.squashed.includes(mixed)) return true;
+        const digits = part.slice(at, at + SECRET_DIGIT_RUN);
+        if (/^\d+$/.test(digits) && value.squashed.includes(digits)) return true;
+      }
+    }
+    // Cut short, by the name's length or by the page.
+    if (!/(…|\.\.\.)$/.test(text)) return false;
+    const stem = squash(text);
+    for (let at = 0; at + MIXED_RUN <= stem.length; at += 1) {
+      if (value.squashed.startsWith(stem.slice(at))) return true;
+    }
+    return false;
+  }
+
+  /** `said`, or '' for each of its strings that holds a hidden value: never part of one. */
+  function withoutHidden(said) {
+    const out = { ...said };
+    let values = null;
+    for (const [key, text] of Object.entries(said)) {
+      if (!text) continue;
+      values ??= hiddenValues();
+      // An id or test id is told by the whole of a value: parts of words are common in them.
+      const held =
+        key === 'testid' || key === 'id'
+          ? (value) => value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed)
+          : (value) => repeats(flat(text), value);
+      if (values.some(held)) out[key] = '';
+    }
+    return out;
+  }
+
+  /**
+   * What each field was called when the person got to it, before anything was
+   * typed: its input step says that, whatever the page has copied since.
+   */
+  let calledAtFocus = new WeakMap();
+
+  const isFieldElement = (el) => ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
+
+  function noteName(field) {
+    if (!field || calledAtFocus.has(field)) return;
+    const { name, context, placeholder } = describe(field);
+    calledAtFocus.set(field, { name, context, placeholder });
+  }
+
   /** The test id attribute the page used, and its value: the step's selector names the one it has. */
   function testId(el) {
     for (const name of ['data-testid', 'data-test']) {
@@ -141,14 +413,19 @@
     // An element in an area the app marked gives none of its attributes
     // away: an id or test id may hold what the mark hides (an email).
     const masked = isMasked(el);
+    const id = masked ? { testid: '', testidAttr: '' } : testId(el);
+    let said = withoutHidden({ name: stepName(el), testid: id.testid, id: masked ? '' : attr(el, 'id'), placeholder: masked ? '' : attr(el, 'placeholder') });
+    said = { ...said, ...withoutHidden({ context: said.name ? '' : stepContext(el) }) };
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
-      name: accessibleName(el),
-      ...(masked ? { testid: '', testidAttr: '' } : testId(el)),
-      id: masked ? '' : attr(el, 'id'),
+      name: said.name,
+      context: said.context,
+      testid: said.testid,
+      testidAttr: said.testid ? id.testidAttr : '',
+      id: said.id,
       inputType: inputType(el),
-      placeholder: masked ? '' : attr(el, 'placeholder'),
+      placeholder: said.placeholder,
     };
   }
 
@@ -229,10 +506,20 @@
 
   /** Sends a message to the service worker; one that says the tab is not recorded disarms. */
   function post(message) {
+    if (held) {
+      // What a label's click made the page do is listed after it. A blank
+      // click is settled by what comes next instead: it may wait seconds.
+      if (held.control) {
+        held.after.push(message);
+        return;
+      }
+      flushHeld();
+    }
     const armsAtSend = arms;
     try {
       const sending = runtime.sendMessage({ ...message, protocol: PROTOCOL }).then(
         (reply) => {
+          takeCarried(reply?.typed);
           if (reply?.recording === false && arms === armsAtSend) stop();
         },
         () => {},
@@ -264,10 +551,73 @@
     return ordinals.get(el);
   }
 
-  function send(kind, el, value, t, url = location.href) {
-    const step = { stepcast: 'step', kind, element: { ...describe(el), ordinal: ordinalOf(el) }, url, t, value };
+  function stepOf(kind, el, value, t, url = location.href) {
+    const element = { ...describe(el), ...(kind === 'input' ? calledAtFocus.get(el) : undefined), ordinal: ordinalOf(el) };
+    return { stepcast: 'step', kind, element, url, t, value };
+  }
+
+  function send(kind, el, value, t, url) {
+    post(marked(stepOf(kind, el, value, t, url)));
+  }
+
+  /** `step`, saying so if its page is being left. */
+  function marked(step) {
     if (leaving) step.leaving = true;
-    post(step);
+    return step;
+  }
+
+  /**
+   * A click held while the page's handlers run, as it may be no step:
+   * - on a label, which passes the click on to its control, and that click
+   *   is the step. A page that cancels it (a filter drawn as a label around
+   *   a checkbox) does not get one, and then the label's click is the step,
+   *   told as its control's.
+   * - on blank space (html or body), a step only if the page changed with it.
+   * What the page sends meanwhile (a submit its handler made, its address)
+   * waits, to be listed after the click.
+   */
+  let held = null;
+
+  function hold(el, wanted = () => true, { control = null, done = () => {}, wait = 0 } = {}) {
+    flushEdit();
+    // Described now, before the page redraws it.
+    const step = stepOf('click', el, undefined, Date.now());
+    held = { step, wanted, control, done, after: [], timer: setTimeout(flushHeld, wait) };
+  }
+
+  function holdBlankClick(el) {
+    let changed = false;
+    const url = location.href;
+    const watcher =
+      typeof MutationObserver === 'function'
+        ? new MutationObserver(() => {
+            changed = true;
+            flushHeld();
+          })
+        : null;
+    watcher?.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    const wanted = () => changed || location.href !== url || (watcher?.takeRecords().length ?? 0) > 0;
+    hold(el, wanted, { done: () => watcher?.disconnect(), wait: BLANK_CLICK_MS });
+  }
+
+  /** Forgets the held click and hands back what waited for it. */
+  function release() {
+    if (!held) return [];
+    const { timer, done, after } = held;
+    clearTimeout(timer);
+    done();
+    held = null;
+    return after;
+  }
+
+  /** The end of the wait for the held click: sends it, if it is a step, then what waited. */
+  function flushHeld() {
+    if (!held) return;
+    const { step, wanted } = held;
+    const send = wanted();
+    const after = release();
+    if (send) post(marked(step));
+    after.forEach(post);
   }
 
   /**
@@ -354,6 +704,7 @@
   // editor before the next event: keep its text from before the page acts.
   function onKeyDown(event) {
     if (!event.isTrusted) return;
+    if (event.key === 'Enter') noteEditors();
     const isField = focused !== null && eventElement(event) === focused.el;
     if (writingKey(event)) lastWritingKey = { el: eventElement(event), act: ++acts };
     // Tab moves focus: the field it goes into was reached by the person.
@@ -448,6 +799,7 @@
 
   function onPointer(event) {
     if (!event.isTrusted) return;
+    noteEditors();
     const el = eventElement(event);
     if (event.type !== 'mouseup') lastPointer = { el, act: ++acts };
     pointerInto = el;
@@ -482,6 +834,8 @@
   function onBeforeInput(event) {
     if (!event.isTrusted) return;
     const el = eventElement(event);
+    // A field focused before the recording began is named now, still untyped.
+    noteName(editingHost(el) ?? el);
     typingInto = editingHost(el) ?? el;
     if (focused?.el === el && focused.reported) {
       // Typing again after a report (a chat box the page cleared): the same
@@ -495,6 +849,10 @@
     if (!event.isTrusted) return;
     watchShadowRoots(event);
     const el = eventElement(event);
+    if (el && (el.isContentEditable || isFieldElement(el))) {
+      noteName(editingHost(el) ?? el);
+      noteValue(el);
+    }
     // Whether it is marked is noted now: the page may take it out of the
     // marked element before its typing is reported.
     focused =
@@ -600,6 +958,7 @@
   function flushTyping({ leaving: away = false } = {}) {
     flushEdit();
     flushField({ leaving: away });
+    flushHeld();
   }
 
   /** The shadow roots that have their own listeners while armed. */
@@ -641,6 +1000,7 @@
         if (record.removedNodes.length > 0) fields.noteRemoved(record.target, record.removedNodes);
         for (const node of record.addedNodes) {
           if (node.nodeType !== 1) continue;
+          noteFields(node);
           fields.noteSecretFields(node);
           // Every field in a node put where a secret field just left.
           fields.noteAdded(record.target, node);
@@ -669,16 +1029,31 @@
     if (!target) return;
     // The path goes through open shadow roots, where closest() stops.
     const el = event.composedPath().find((node) => node instanceof Element && node.matches(ACTIONABLE)) ?? target;
-    // A label passes the click on to its control, and that click is the step.
-    if (el.tagName === 'LABEL' && el.control) return;
+    // A label passes the click on to its control, and that click is the step;
+    // the label's own is one only if that never comes (see hold).
+    // A click into a text field is none either way.
+    if (el.tagName === 'LABEL' && el.control) {
+      flushHeld();
+      // A disabled control (its own, or its fieldset's) gets no click either.
+      if (!el.control.matches(':disabled') && !el.control.matches(TEXT_INPUT)) hold(el.control, undefined, { control: el.control });
+      return;
+    }
+    // The label's control got its click: that is the step.
+    if (held?.control && event.composedPath().includes(held.control)) release().forEach(post);
     // Clicking into a text field is not a step; typing into it is.
     if (el.matches(TEXT_INPUT) || el.matches(TEXT_ROLE) || target.isContentEditable || el.isContentEditable) return;
+    if (el === document.documentElement || el === document.body) {
+      flushHeld();
+      holdBlankClick(el);
+      return;
+    }
     report('click', el);
   }
 
   function onChange(event) {
-    if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
+    if (el) noteValue(el);
+    if (!event.isTrusted || !firstSight(event)) return;
     if (!el) return;
     // Marked when it got focus, even if the page took the mark away since.
     const masked = focused?.el === el && focused.masked;
@@ -700,6 +1075,10 @@
 
   function onInput(event) {
     const el = eventElement(event);
+    // Whoever wrote it: a password manager's fill is a typed value too.
+    // Read before the page's own handlers copy or change it.
+    if (editingHost(el)) noteEditorSoon(editingHost(el));
+    else noteValue(el);
     // Anything that says the field changed, trusted or not: a password manager's fill.
     if (focused && el === focused.el) focused.filled = true;
     if (!event.isTrusted) return;
@@ -737,6 +1116,7 @@
   // script's blur() may end it too.
   function onFocusOut(event) {
     const el = eventElement(event);
+    noteEditors();
     if (edit && editingHost(el) === edit.host) flushEdit();
     // Its change event, if any, came first.
     if (focused?.el === el) focused = null;
@@ -777,6 +1157,7 @@
     leaving = window === window.top;
     try {
       flushTyping({ leaving: true });
+      carryHidden();
     } finally {
       leaving = false;
     }
@@ -812,12 +1193,18 @@
     // A password field shown as text before anything is typed stays masked;
     // each injection (a new page, a reattach) looks again.
     fields.noteSecretFields(document);
-    if (controller) return;
+    if (controller) {
+      noteFields(document);
+      return;
+    }
     controller = new AbortController();
     watched = new WeakSet();
     handled = new WeakSet();
     typingSince = new WeakMap();
+    calledAtFocus = new WeakMap();
     watchFields(document);
+    searched = new WeakSet();
+    noteFields(document);
     listen(document, 'click', onClick);
     listen(document, 'change', onChange);
     listen(document, 'beforeinput', onBeforeInput);
@@ -846,6 +1233,7 @@
   function stop() {
     clearTimeout(edit?.timer);
     edit = null;
+    release();
     focused = null;
     controller?.abort();
     controller = null;

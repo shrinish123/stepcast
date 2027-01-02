@@ -153,6 +153,197 @@
     return ownText || clip(attr(el, 'placeholder'), max) || clip(attr(el, 'title'), max) || clip(attr(el, 'alt'), max) || clip(attr(el, 'name'), max);
   }
 
+  // What a step calls an element: its name, and, for one with none, where it
+  // is (stepContext). accessibleName above is what secret detection reads,
+  // and stays as it was.
+  //
+  // A name ends up in reports, so it is never taken from text that may repeat
+  // what was typed. An element one can act on is named by what it says, as in
+  // accessibleName; anything else only by its attributes and its icon's
+  // title. A page can copy what is typed into any of these, so
+  // content/steps.js has the last word: it blanks what repeats a typed value.
+
+  /** What shows a value that was typed or picked: a toggle and a button input show none. */
+  const HOLDS_VALUE = `input${['checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'hidden'].map((type) => `:not([type=${type}])`).join('')},textarea,select,[contenteditable]:not([contenteditable=false]),${FIELD_ROLE}`;
+  /** What makes an element with more text than a name holds a container, not to be named from what is in it. */
+  const NESTED = 'a[href],button,summary,[onclick],[role=button],[role=link]';
+  const HEADINGS = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+  /** Icons: what names an element that shows no text. */
+  const ICONS = 'svg,[role=img]';
+  /** Alt text and labels that say nothing about what they are on. */
+  const NO_NAME = /^\s*(true|false|null|undefined|image|img|photo|picture|icon|logo|thumbnail|placeholder|loading|(image|photo) (un|not )available|no image)?\s*$/i;
+  /** An image's alt with these words is not copied into a name. */
+  const SECRET_ALT = /\b(password|passcode|secret|token|recovery|seed|otp|cvv|api[\s_-]?key|private key)\b/i;
+  /** Elements looked at for a picture's name, at most. */
+  const MAX_PICTURES = 40;
+  const LANDMARKS = [
+    ['search form', '[role=search],search'],
+    ['dialog', 'dialog,[role=dialog],[role=alertdialog]'],
+    ['navigation', 'nav,[role=navigation]'],
+    ['header', 'header,[role=banner]'],
+    ['footer', 'footer,[role=contentinfo]'],
+    ['sidebar', 'aside,[role=complementary]'],
+    ['main content', 'main,[role=main]'],
+  ];
+  const ANY_LANDMARK = LANDMARKS.map(([, selector]) => selector).join(',');
+
+  const meaningful = (text, max) => (NO_NAME.test(text ?? '') ? '' : clip(text, max));
+  /** A video's length, as a badge over its thumbnail shows or says it. */
+  const DURATION = /^\s*(\d{1,2}(:\d{2}){1,2}|(\d+ (hours?|minutes?|seconds?)(, )?)+)(\s+(now playing|watch later|add to queue|keep hovering to play|live|new))*\s*$/i;
+
+  /** Whether `el` is a link that goes to a page, such as a product's. */
+  function leadsToPage(el) {
+    const href = el.tagName === 'A' ? attr(el, 'href').trim() : '';
+    return href !== '' && href !== '#' && !/^(javascript|data|blob):/i.test(href);
+  }
+
+  /**
+   * The text an element shows; '' for a large one. One that holds a field
+   * gives only its caption: its own words, else what its first element shows
+   * ahead of the field. What comes with or after a field may repeat what was
+   * typed into it (the mirror a textarea grows by, an editor's preview).
+   */
+  function shownText(el, max) {
+    // Sized before anything searches it. A label is let through: its
+    // select's options do not make its caption large.
+    if (isField(el) || (el.tagName !== 'LABEL' && isLarge(el)) || holdsMask(el)) return '';
+    if (!el.querySelector?.(HOLDS_VALUE)) return isLarge(el) ? '' : clip(el.innerText, max);
+    const own = clip([...(el.childNodes ?? [])].filter((node) => node.nodeType === 3).map((node) => node.textContent).join(' '), max);
+    if (own) return own;
+    const first = el.children?.[0];
+    if (!first || isField(first) || first.matches(HOLDS_VALUE) || first.querySelector?.(HOLDS_VALUE) || isLarge(first) || !isShown(first)) return '';
+    return clip(first.innerText, max);
+  }
+
+  /** Whether `el` is drawn: not left out of the page, nor invisible. */
+  function isShown(el) {
+    return el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
+  }
+
+  /** What an icon says it is: its aria-label, or an svg's title. */
+  function iconName(el, max) {
+    if (isMasked(el)) return '';
+    const title = el.tagName.toLowerCase() === 'svg' ? [...(el.children ?? [])].find((child) => child.tagName.toLowerCase() === 'title') : null;
+    const said = meaningful(attr(el, 'aria-label') || title?.textContent, max);
+    return DURATION.test(said) ? '' : said;
+  }
+
+  /**
+   * The first name among the pictures in `el`, never several joined: an
+   * image's alt on a link to a page (a product's picture), else an icon's.
+   * An alt elsewhere, or one of a single word, may be a value the page holds.
+   */
+  function pictureName(el, max) {
+    if (holdsMask(el)) return '';
+    const images = leadsToPage(el) ? [...(el.querySelectorAll?.('img') ?? [])].slice(0, MAX_PICTURES) : [];
+    for (const image of images) {
+      const alt = isMasked(image) ? '' : meaningful(attr(image, 'alt'), max);
+      if (/\S\s+\S/.test(alt) && !SECRET_ALT.test(alt)) return alt;
+    }
+    for (const icon of [...(el.querySelectorAll?.(ICONS) ?? [])].slice(0, MAX_PICTURES)) {
+      const name = iconName(icon, max);
+      if (name) return name;
+    }
+    return '';
+  }
+
+  /** The name the content of something one can act on gives it. */
+  function contentName(el, max) {
+    const long = (el.textContent?.length ?? 0) > max;
+    const link = leadsToPage(el);
+    // A card (a link with more text than a name holds) is named by its heading.
+    if (long && link && !holdsMask(el)) {
+      const heading = el.querySelector?.(HEADINGS);
+      const text = heading ? shownText(heading, max) : '';
+      if (text) return text;
+    }
+    // A label is its control's caption, links in it and all.
+    const caption = el.tagName === 'LABEL';
+    if (!link && !caption && isLarge(el)) return '';
+    const container = !link && !caption && Boolean(el.querySelector?.(NESTED));
+    if (container && long) return '';
+    const text = shownText(el, max);
+    // A thumbnail's badge says how long the video is, not which it is.
+    if (text && !(DURATION.test(text) && el.querySelector?.('img'))) return text;
+    return container ? '' : pictureName(el, max);
+  }
+
+  /** The name a step gives `el`, cut for showing: only what the element is itself called. */
+  function stepName(el, max = MAX_NAME) {
+    // A marked element's names are page text the app keeps out.
+    if (isMasked(el)) return '';
+    const label = clip(attr(el, 'aria-label'), max);
+    if (label) return label;
+    const root = el.getRootNode();
+    const labelledBy = clip(
+      attr(el, 'aria-labelledby')
+        .split(/\s+/)
+        .map((id) => (id ? root.getElementById?.(id) : null))
+        .map((labelling) => (labelling && !touchesMask(labelling) ? shownText(labelling, max) : ''))
+        .join(' '),
+      max,
+    );
+    if (labelledBy) return labelledBy;
+    // A form is named by what it says it is, never by what is in it.
+    if (el.tagName === 'FORM') return clip(attr(el, 'title'), max);
+    const labels = FORM_CONTROL.has(el.tagName) ? [...(el.labels ?? [])] : [];
+    const labelText = clip(labels.map((label) => (touchesMask(label) ? '' : contentName(label, max))).join(' '), max);
+    if (labelText) return labelText;
+    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(inputType(el))) {
+      const value = clip(el.value, max);
+      if (value) return value;
+    }
+    let content = '';
+    if (el.matches(ACTIONABLE)) content = isField(el) ? '' : contentName(el, max);
+    else {
+      // An icon clicked outside anything one acts on.
+      const icon = el.closest?.('svg');
+      content = icon ? iconName(icon, max) : '';
+    }
+    const attributes = content || meaningful(attr(el, 'placeholder'), max) || meaningful(attr(el, 'title'), max) || meaningful(attr(el, 'alt'), max);
+    // A form field's `name` is the developer's word for it, never typed.
+    return attributes || (FORM_CONTROL.has(el.tagName) && el.tagName !== 'BUTTON' ? clip(attr(el, 'name'), max) : '');
+  }
+
+  /** Whether `form` searches: by its role, its address or the field in it. */
+  function searches(form) {
+    if (form.closest?.('[role=search],search')) return true;
+    if (/(^|\/)search(\/|\?|$)/i.test(attr(form, 'action'))) return true;
+    return [...(form.querySelectorAll?.('input') ?? [])].some(
+      (input) =>
+        inputType(input) === 'search' ||
+        /^(q|query|search)$/i.test(attr(input, 'name')) ||
+        /\bsearch\b/i.test(`${attr(input, 'placeholder')} ${attr(input, 'aria-label')}`),
+    );
+  }
+
+  /**
+   * Where an element with no name is ("in Main navigation"), from what the
+   * page calls its form or landmark, never from their content or from ids and
+   * `name` attributes, which are a framework's as often as words.
+   */
+  function stepContext(el, max = MAX_NAME) {
+    if (isMasked(el) || ['FORM', 'BODY', 'HTML'].includes(el.tagName)) return '';
+    const form = el.closest?.('form');
+    const tag = el.tagName;
+    const submits = (tag === 'BUTTON' && inputType(el) === 'submit') || (tag === 'INPUT' && ['submit', 'image'].includes(inputType(el)));
+    if (form && submits && searches(form)) return 'in search form';
+    const called = (node) => (isMasked(node) ? '' : clip(attr(node, 'aria-label') || attr(node, 'title'), max));
+    // "in Main navigation": the name is cut, never the kind, and a name that
+    // ends with the kind does not say it twice.
+    const within = (name, kind) => {
+      if (!name) return `in ${kind}`;
+      if (name.toLowerCase().endsWith(kind.split(' ').at(-1))) return `in ${name}`;
+      return `in ${clip(name, max - kind.length - 4)} ${kind}`;
+    };
+    const formName = form ? called(form) : '';
+    if (formName) return within(formName, 'form');
+    const landmark = el.closest?.(ANY_LANDMARK);
+    if (!landmark) return '';
+    const kind = LANDMARKS.find(([, selector]) => landmark.matches(selector))[0];
+    return within(called(landmark), kind);
+  }
+
   /** Whether the element holds what the person typed or picked. */
   function isField(el) {
     return (FORM_CONTROL.has(el.tagName) && el.tagName !== 'BUTTON') || el.isContentEditable || FIELD_ROLES.has(attr(el, 'role'));
@@ -401,6 +592,8 @@
     attr,
     inputType,
     accessibleName,
+    stepName,
+    stepContext,
     isField,
     isLarge,
     editingHost,

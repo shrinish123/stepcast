@@ -15,7 +15,7 @@ const SHOW_SECRETS = readFileSync(new URL('../content/show-secrets.js', import.m
 
 /** Matches one compound selector such as `input:not([type])` or `[role=button]`. */
 function matchesCompound(el, selector) {
-  const [, tag, rest] = /^([a-z]*)(.*)$/i.exec(selector.trim());
+  const [, tag, rest] = /^([a-z]*[0-9]?)(.*)$/i.exec(selector.trim());
   if (tag && el.tagName !== tag.toUpperCase()) return false;
   const parts = rest.match(/:not\(\[[^\]]+\]\)|\[[^\]]+\]/g) ?? [];
   if (parts.join('') !== rest) throw new Error(`the fake DOM does not support the selector ${selector}`);
@@ -84,6 +84,8 @@ class FakeElement {
     this.isContentEditable = false;
     this.innerText = text;
     this.textContent = text;
+    this.children = [];
+    if (parent instanceof FakeElement) parent.children.push(this);
     Object.defineProperties(this, Object.getOwnPropertyDescriptors(props));
     if (this.type === undefined && ['INPUT', 'BUTTON'].includes(this.tagName)) {
       this.type = (attrs.type ?? (this.tagName === 'BUTTON' ? 'submit' : 'text')).toLowerCase();
@@ -99,12 +101,21 @@ class FakeElement {
   }
 
   matches(selector) {
+    if (selector === ':disabled') return Boolean(this.disabled);
     return selector.split(',').some((compound) => matchesCompound(this, compound));
   }
 
   closest(selector) {
     for (let el = this; el; el = el.parentElement) if (el.matches(selector)) return el;
     return null;
+  }
+
+  querySelectorAll(selector) {
+    return this.children.flatMap((child) => [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null;
   }
 
   getRootNode() {
@@ -225,7 +236,7 @@ test('a click on a button is a step named by its text', () => {
   const { ordinal, ...element } = page.sent[0].element;
   assert.ok(ordinal > 0);
   assert.deepEqual(element, {
-    tag: 'button', role: 'button', name: 'Create project', testid: 'create', testidAttr: 'data-testid', id: '', inputType: 'submit', placeholder: '',
+    tag: 'button', role: 'button', name: 'Create project', context: '', testid: 'create', testidAttr: 'data-testid', id: '', inputType: 'submit', placeholder: '',
   });
   assert.equal(page.sent[0].url, 'https://app.test/page');
 });
@@ -650,7 +661,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   box.textContent = '';
   holding(box, null);
   chat.fire('focusout', box);
-  assert.deepEqual(chat.sent.map((m) => m.value), ['[redacted]']);
+  assert.deepEqual(chat.sent.filter((m) => m.stepcast === 'step').map((m) => m.value), ['[redacted]']);
 
   // An editor in a marked panel, taken out of it before its typing is sent.
   const page = loadPage();
@@ -662,7 +673,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   draft.parentElement = null;
   draft.parentNode = null;
   page.context.__stepcastDisarm();
-  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
+  assert.deepEqual(page.sent.filter((message) => message.stepcast === 'step').map((m) => m.value), ['[redacted]']);
 
   // A focused field in a marked panel, taken out of it before the page goes away.
   const form = loadPage();
@@ -673,7 +684,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   field.parentElement = null;
   field.parentNode = null;
   form.window.dispatch('pagehide', { isTrusted: true });
-  assert.deepEqual(form.sent.map((m) => m.value), ['[redacted]']);
+  assert.deepEqual(form.sent.filter((m) => m.stepcast === 'step').map((m) => m.value), ['[redacted]']);
 });
 
 test('a field marked when it got focus is redacted at its change, after the mark is gone', () => {
@@ -795,9 +806,9 @@ test('an element is not named by marked text', () => {
     return el;
   };
   page.fire('click', labelled('marked'));
-  assert.equal(name(), 'pay', 'a marked labelling element does not name');
+  assert.equal(name(), '', 'a marked labelling element does not name');
   page.fire('click', labelled('holder'));
-  assert.equal(name(), 'pay', 'nor one holding a mark');
+  assert.equal(name(), '', 'nor one holding a mark');
   page.fire('click', labelled('plain'));
   assert.equal(name(), 'Pay now');
   page.fire('click', new FakeElement('button', { text: 'Save' }));
@@ -818,7 +829,7 @@ test('typing in a focused field with no change event yet is sent when disarmed o
     field.value = 'Quarterly plan';
     page.fire('input', field);
     leave(page);
-    assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]', 'Quarterly plan']);
+    assert.deepEqual(page.sent.filter((message) => message.stepcast === 'step').map((m) => m.value), ['[redacted]', 'Quarterly plan']);
   }
 });
 
@@ -2043,4 +2054,554 @@ test('focus a script moves (no sourceCapabilities) right after the person\'s Tab
     page.fire('submit', form);
     assert.equal(stepsSent(page).some(([kind]) => kind === 'input'), recorded, name);
   }
+});
+
+/** The names of the steps `page` sent. */
+const names = (page) => page.sent.map((step) => step.element.name);
+const contexts = (page) => page.sent.map((step) => step.element.context);
+const el = (tag, options) => new FakeElement(tag, options);
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+/** A filter as Flipkart draws it: a label around a checkbox and its text. */
+function filter() {
+  const label = el('label', { text: '4★ & above' });
+  const box = el('input', { parent: label, attrs: { type: 'checkbox' }, props: { labels: [label], value: 'on' } });
+  label.control = box;
+  const caption = el('div', { parent: label, text: '4★ & above' });
+  return { label, box, caption };
+}
+
+test('a label click the page cancels is a step of its own, told as its control\'s', async () => {
+  const page = loadPage();
+  const { caption } = filter();
+  const event = { defaultPrevented: false };
+  page.fire('click', caption, event);
+  assert.deepEqual(page.sent, []);
+  await tick();
+  assert.equal(page.sent.length, 1);
+  assert.equal(page.sent[0].kind, 'click');
+  assert.equal(page.sent[0].element.role, 'checkbox');
+  assert.equal(page.sent[0].element.name, '4★ & above');
+});
+
+test('a label click and the click it passes on are one step', async () => {
+  const page = loadPage();
+  const { caption, box } = filter();
+  page.fire('click', caption);
+  page.fire('click', box);
+  page.fire('change', box);
+  await tick();
+  assert.equal(page.sent.length, 1);
+  assert.equal(page.sent[0].element.name, '4★ & above');
+});
+
+test('a cancelled label click is sent before the page change it made, and as the page goes away', async () => {
+  const page = loadPage({ navigation: Object.assign(eventTarget(), { currentEntry: { key: 'k', index: 1 } }) });
+  const { caption } = filter();
+  page.fire('click', caption, { defaultPrevented: true });
+  page.context.navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  await tick();
+  assert.deepEqual(page.sent.map((m) => m.stepcast), ['step', 'page']);
+  page.fire('click', filter().caption, { defaultPrevented: true });
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.equal(page.sent.filter((m) => m.stepcast === 'step').length, 2);
+});
+
+test('a label click on a disabled control or a text field is no step', async () => {
+  const page = loadPage();
+  const { caption, box } = filter();
+  box.disabled = true;
+  page.fire('click', caption);
+  const label = el('label', { text: 'Email' });
+  label.control = el('input', { attrs: { type: 'email' }, props: { labels: [label], value: 'me@example.com' } });
+  page.fire('click', label);
+  await tick();
+  assert.deepEqual(page.sent, []);
+});
+
+test('an image link is named by its image, a large card too', () => {
+  const page = loadPage();
+  const link = el('a', { attrs: { href: '/p' } });
+  el('img', { parent: link, attrs: { alt: 'Sony WH-CH520 headphones' } });
+  page.fire('click', link);
+  const card = el('a', { attrs: { href: '/p' }, text: 'x'.repeat(2000) });
+  el('img', { parent: card, attrs: { alt: 'boAt Rockerz' } });
+  page.fire('click', card);
+  assert.deepEqual(names(page), ['Sony WH-CH520 headphones', 'boAt Rockerz']);
+});
+
+test('an icon button is named by its svg title or aria-label, clicked on the icon or the button', () => {
+  const page = loadPage();
+  const button = el('button', { attrs: { type: 'button' } });
+  const svg = el('svg', { parent: button });
+  el('title', { parent: svg, text: 'Add to wishlist' });
+  page.fire('click', el('path', { parent: svg }));
+  const labelled = el('button', { attrs: { type: 'button' } });
+  el('svg', { parent: labelled, attrs: { 'aria-label': 'Close' } });
+  page.fire('click', labelled);
+  const bare = el('div');
+  const loose = el('svg', { parent: bare });
+  el('title', { parent: loose, text: 'Share' });
+  page.fire('click', el('path', { parent: loose }));
+  assert.deepEqual(names(page), ['Add to wishlist', 'Close', 'Share']);
+});
+
+test('an unnamed control has no name, and says where it is in its context', () => {
+  const page = loadPage();
+  const search = el('form', { attrs: { action: '/search' } });
+  el('input', { parent: search, attrs: { type: 'text', name: 'q' } });
+  page.fire('click', el('button', { parent: search }));
+  const checkout = el('form', { attrs: { 'aria-label': 'Checkout', name: 'aspnetForm' } });
+  page.fire('click', el('button', { parent: checkout }));
+  page.fire('click', el('button', { parent: el('form', { attrs: { name: 'aspnetForm', id: 'aspnetForm' } }) }));
+  const nav = el('nav', { attrs: { 'aria-label': 'Main' } });
+  page.fire('click', el('button', { parent: nav, attrs: { type: 'button' } }));
+  page.fire('click', el('a', { parent: el('footer'), attrs: { href: '/' } }));
+  assert.deepEqual(names(page), ['', '', '', '', '']);
+  assert.deepEqual(contexts(page), ['in search form', 'in Checkout form', '', 'in Main navigation', 'in footer']);
+});
+
+test('text of an element one cannot act on is never its name, however short', () => {
+  const page = loadPage();
+  // A sent chat message, a recovery word, a password shown, a code joined from
+  // one box per character, a mirror restyled or cut short, a card preview.
+  const texts = ['my pin is tiger lily', 'abandon', 'Tr0ub4dor&3', '492817', 'HUNTER2', 'correct hors…', 'Price -- Low to High'];
+  for (const text of texts) page.fire('click', el('div', { text }));
+  const card = el('div', { text: 'Secret plan' });
+  el('h3', { parent: card, text: 'Secret plan' });
+  page.context.getComputedStyle = () => ({ cursor: 'pointer', getPropertyValue: () => '' });
+  page.fire('click', el('span', { parent: card, text: 'Secret plan' }));
+  assert.deepEqual(names(page), Array(texts.length + 1).fill(''));
+});
+
+/** An element whose own text nodes are `own`, holding its fake children too. */
+function withOwnText(element, own) {
+  Object.defineProperty(element, 'childNodes', { get: () => [{ nodeType: 3, textContent: own }, ...element.children] });
+  return element;
+}
+
+test('a label or button that holds a field is named by its own words, none of what is in its elements', () => {
+  const page = loadPage();
+  // An autosize textarea's mirror inside the label, and a rich editor's preview.
+  const label = withOwnText(el('label', { text: 'Note typed secret' }), 'Note');
+  const area = el('textarea', { parent: label, text: 'typed secret', props: { value: 'typed secret', labels: [label] } });
+  el('div', { parent: label, text: 'typed secret' });
+  label.control = area;
+  page.fire('change', area);
+  const chip = withOwnText(el('div', { attrs: { onclick: '' }, text: 'Draft typed secret' }), 'Draft');
+  el('div', { parent: chip, attrs: { contenteditable: 'true' }, text: 'typed secret' });
+  el('div', { parent: chip, text: 'typed secret' });
+  page.fire('click', chip);
+  assert.deepEqual(names(page), ['Note', 'Draft']);
+});
+
+test('text beside a checkbox with no label of its own is not its name', () => {
+  const page = loadPage();
+  const box = el('input', { attrs: { type: 'checkbox' }, props: { nextElementSibling: el('span', { text: 'typed secret' }) } });
+  page.fire('click', box);
+  assert.deepEqual(names(page), ['']);
+});
+
+test('an image names a link to a page by an alt of several words, and nothing else', () => {
+  const page = loadPage();
+  const image = (tag, attrs, alt) => {
+    const holder = el(tag, { attrs });
+    el('img', { parent: holder, attrs: { alt } });
+    page.fire('click', holder);
+  };
+  image('a', { href: '/p' }, 'Sony WH-CH520 headphones');
+  // An unshaped secret, a button's or a script's picture, and alts that say nothing.
+  image('a', { href: '/p' }, 'Tr0ub4dor&3');
+  image('a', { href: '/p' }, 'recovery phrase abandon ability');
+  image('a', { href: '#' }, 'typed secret words');
+  image('button', { type: 'button' }, 'typed secret words');
+  for (const junk of ['true', 'false', 'image unavailable', 'placeholder', '']) image('a', { href: '/p' }, junk);
+  page.fire('click', el('img', { attrs: { alt: 'true' } }));
+  assert.deepEqual(names(page), ['Sony WH-CH520 headphones', ...Array(10).fill('')]);
+});
+
+test('pictures are never joined, and a duration badge does not name a video link', () => {
+  const page = loadPage();
+  const link = el('a', { attrs: { href: '/watch' } });
+  el('img', { parent: link, attrs: { alt: 'true' } });
+  el('img', { parent: link, attrs: { alt: 'Lofi beats to study' } });
+  el('img', { parent: link, attrs: { alt: 'Channel avatar picture' } });
+  el('div', { parent: link, attrs: { 'aria-label': '3 hours, 57 seconds' } });
+  page.fire('click', link);
+  assert.deepEqual(names(page), ['Lofi beats to study']);
+});
+
+test('an icon button is named by its svg title or aria-label, clicked on the icon or the button', () => {
+  const page = loadPage();
+  const button = el('button', { attrs: { type: 'button' } });
+  const svg = el('svg', { parent: button });
+  el('title', { parent: svg, text: 'Add to wishlist' });
+  page.fire('click', el('path', { parent: svg }));
+  const labelled = el('button', { attrs: { type: 'button' } });
+  el('svg', { parent: labelled, attrs: { 'aria-label': 'Close' } });
+  page.fire('click', labelled);
+  const bare = el('svg', { parent: el('div') });
+  el('title', { parent: bare, text: 'Share' });
+  page.fire('click', el('path', { parent: bare }));
+  assert.deepEqual(names(page), ['Add to wishlist', 'Close', 'Share']);
+});
+
+test('a container is not named from what is in it', () => {
+  const page = loadPage();
+  const box = el('div', { attrs: { onclick: '' } });
+  el('svg', { parent: box, attrs: { 'aria-label': 'Visa logo' } });
+  el('button', { parent: box, text: 'Delete account' });
+  page.fire('click', box);
+  const header = el('div', { attrs: { onclick: '' }, text: 'Explore Plus Login Become a Seller More Cart '.repeat(3) });
+  el('a', { parent: header, attrs: { href: '/login' }, text: 'Login' });
+  page.fire('click', header);
+  assert.deepEqual(names(page), ['', '']);
+});
+
+test('a card link is named by its heading', () => {
+  const page = loadPage();
+  const link = el('a', { attrs: { href: '/p' }, text: 'Rating 4.3 and more than a name holds '.repeat(4) });
+  el('h3', { parent: link, text: 'Keychron K2' });
+  page.fire('click', link);
+  assert.deepEqual(names(page), ['Keychron K2']);
+});
+
+test('a submit a label handler made before it cancelled the click is listed after the click', async () => {
+  const page = loadPage();
+  const { caption } = filter();
+  const form = el('form', { attrs: { 'aria-label': 'Filters' } });
+  const event = { defaultPrevented: false };
+  page.fire('click', caption, event);
+  // As form.requestSubmit() does: a trusted submit, before preventDefault().
+  page.fire('submit', form);
+  event.defaultPrevented = true;
+  await tick();
+  assert.deepEqual(page.sent.map((step) => step.kind), ['click', 'submit']);
+});
+
+test('a label click on a checkbox a fieldset disables is no step', async () => {
+  const page = loadPage();
+  const { caption, box } = filter();
+  box.matches = (selector) => selector === ':disabled';
+  page.fire('click', caption);
+  await tick();
+  assert.deepEqual(page.sent, []);
+});
+
+test('the options of a select neither name its label nor make it too large to be named', () => {
+  const page = loadPage();
+  const label = el('label', {
+    text: 'x'.repeat(2000),
+    props: {
+      get childNodes() {
+        return [{ nodeType: 3, textContent: 'Country' }, this.children[0]];
+      },
+    },
+  });
+  const select = el('select', { parent: label, text: 'India', props: { labels: [label], selectedOptions: [{ label: 'India' }] } });
+  label.control = select;
+  page.fire('change', select);
+  assert.deepEqual(names(page), ['Country']);
+});
+
+test('a click on blank space is no step, unless the page changed with it', async () => {
+  const watchers = [];
+  const page = loadPage();
+  page.context.MutationObserver = class {
+    constructor(changed) {
+      this.changed = changed;
+    }
+    observe() {
+      watchers.push(this);
+    }
+    takeRecords() {
+      return [];
+    }
+    disconnect() {}
+  };
+  const body = el('body');
+  page.context.document.body = body;
+  page.fire('click', body);
+  await tick();
+  assert.deepEqual(page.sent, []);
+  page.fire('click', body);
+  watchers.at(-1).changed();
+  await tick();
+  assert.equal(page.sent.length, 1);
+});
+
+
+test('a label around a field keeps its caption, never what mirrors the field', () => {
+  const page = loadPage();
+  const labelled = (...children) => {
+    const label = withOwnText(el('label', { text: 'Email typed secret' }), '');
+    for (const [tag, options] of children) el(tag, { parent: label, ...options });
+    const input = label.querySelector('input') ?? label.querySelector('textarea');
+    input.labels = [label];
+    page.fire('change', input);
+  };
+  const input = ['input', { attrs: { type: 'text' }, props: { value: 'typed secret' } }];
+  const mirror = ['span', { text: 'typed secret' }];
+  labelled(['span', { text: 'Email' }], input, mirror);
+  labelled(input, mirror);
+  labelled(['span', { text: 'typed secret', props: { checkVisibility: () => false } }], input);
+  assert.deepEqual(names(page), ['Email', '', '']);
+});
+
+test('a checkbox keeps the name of a long label that has a link in it', () => {
+  const page = loadPage();
+  const label = el('label', { text: 'I agree to the terms of service and to the privacy policy of the company and its partners' });
+  el('a', { parent: label, attrs: { href: '/terms' }, text: 'terms of service' });
+  const box = el('input', { attrs: { type: 'checkbox' }, props: { labels: [label] } });
+  page.fire('click', box);
+  assert.match(names(page)[0], /^I agree to the terms/);
+});
+
+/** A page whose document holds `fields`, as a scan for typed values finds them, and one of them typed `value` into. */
+function typedPage(value, { type = 'text', tag = 'input' } = {}) {
+  const page = loadPage();
+  const field = el(tag, { attrs: { type }, props: { value } });
+  const fields = [field];
+  page.context.document.querySelectorAll = (selector) => (selector.includes('password') ? fields.filter((one) => one.type === 'password') : fields);
+  // Arming looks at the fields there are.
+  page.inject();
+  return { page, field, fields };
+}
+
+/** The name and context of a click on an element that `make` builds to repeat what was typed. */
+function clicked(page, make) {
+  page.fire('click', make());
+  const { name, context } = page.sent.at(-1).element;
+  return `${name}|${context}`;
+}
+
+test('nothing a step says about an element repeats a secret, however the page split or restyled it', () => {
+  const { page } = typedPage('violet harbor 4821', { type: 'password' });
+  const button = (options) => el('button', { ...options, attrs: { type: 'button', ...options.attrs } });
+  const echoes = [
+    () => button({ text: 'Copy violet harbor 4821' }),
+    () => button({ text: 'VIOLET  Harbor' }),
+    // Cut short, split in boxes, and its digits alone.
+    () => button({ text: 'viol…' }),
+    () => button({ text: '4 8\n2 1' }),
+    () => button({ text: 'Card ending 821' }),
+    () => button({ attrs: { 'aria-label': 'violet harbor' } }),
+    () => button({ attrs: { title: 'violet harbor' } }),
+    () => el('a', { attrs: { href: '/p', title: 'Open violet harbor' } }),
+    () => el('div', { attrs: { title: 'violet harbor' } }),
+  ];
+  for (const make of echoes) assert.equal(clicked(page, make), '|');
+  assert.equal(clicked(page, () => button({ text: 'Save' })), 'Save|');
+});
+
+test('where an element is is blanked too, and so is a placeholder, a test id and an id', () => {
+  const { page } = typedPage('hunter2pass', { type: 'password' });
+  const nav = el('nav', { attrs: { 'aria-label': 'hunter2pass' } });
+  const button = el('button', { parent: nav, attrs: { type: 'button', placeholder: 'hunter', id: 'row-hunter2pass', 'data-testid': 'hunter2pass' } });
+  page.fire('click', button);
+  const { name, context, placeholder, id, testid } = page.sent[0].element;
+  assert.deepEqual([name, context, placeholder, id, testid], ['', '', '', '', '']);
+});
+
+test('a field since cleared still counts, typed or written by a password manager', () => {
+  const { page, field } = typedPage('', { type: 'password' });
+  for (const value of ['s', 'sec', 'secret plan', '']) {
+    field.value = value;
+    page.fire('input', field, { trusted: value !== 'sec' });
+  }
+  assert.equal(clicked(page, () => el('button', { text: 'Send secret plan' })), '|');
+});
+
+test('the boxes of a code typed a character each stand for one value', () => {
+  const { page, fields } = typedPage('');
+  const boxes = ['4', '8', '2', '1'].map((value) => el('input', { attrs: { type: 'text', maxlength: '1', inputmode: 'numeric' }, props: { value } }));
+  fields.splice(0, 1, ...boxes);
+  page.inject();
+  assert.equal(clicked(page, () => el('button', { text: 'Code 4821' })), '|');
+});
+
+test('what is typed in an editor is kept out, though the message was sent and the editor cleared', () => {
+  const page = loadPage();
+  const editor = el('div', { attrs: { contenteditable: 'true', 'aria-label': 'Recovery phrase' }, props: { isContentEditable: true } });
+  editor.textContent = 'meet at the harbor';
+  page.fire('input', editor);
+  page.fire('keydown', editor, { key: 'Enter' });
+  editor.textContent = '';
+  page.fire('click', el('button', { text: 'meet at the harbor' }));
+  assert.equal(page.sent.at(-1).element.name, '');
+});
+
+test('an input step says what its field was called before anything was typed', () => {
+  const page = loadPage();
+  const label = el('label', { text: 'Email' });
+  const field = el('input', { attrs: { type: 'email' }, props: { labels: [label], value: '' } });
+  page.fire('focusin', field);
+  page.fire('input', field);
+  // The page copies the typing into the caption, and the value shares a part with the caption.
+  field.value = 'mail@example.com';
+  label.innerText = 'mail@example.com';
+  page.fire('input', field);
+  page.fire('change', field);
+  assert.equal(page.sent.at(-1).element.name, 'Email');
+});
+
+test('aria-label comes before aria-labelledby, as secret detection reads them', () => {
+  const page = loadPage();
+  const button = el('button', { attrs: { 'aria-label': 'Copy', 'aria-labelledby': 'preview' } });
+  button.getRootNode = () => ({ getElementById: () => el('div', { text: 'other words' }) });
+  page.fire('click', button);
+  assert.deepEqual(names(page), ['Copy']);
+});
+
+test('a context says its kind once, and keeps it however long the name is', () => {
+  const page = loadPage();
+  const inside = (tag, attrs) => el('button', { parent: el(tag, { attrs }), attrs: { type: 'button' } });
+  page.fire('click', inside('nav', { 'aria-label': 'Main navigation' }));
+  page.fire('click', inside('div', { role: 'dialog', 'aria-label': 'Share Dialog' }));
+  page.fire('click', inside('nav', { 'aria-label': 'word '.repeat(40) }));
+  const [first, second, third] = contexts(page);
+  assert.equal(first, 'in Main navigation');
+  assert.equal(second, 'in Share Dialog');
+  assert.match(third, /^in word .*… navigation$/);
+  assert.ok(third.length <= 84);
+});
+
+test('a thumbnail link is not named by the length on its badge', () => {
+  const page = loadPage();
+  const link = el('a', { attrs: { href: '/watch' }, text: '3:46' });
+  el('img', { parent: link, attrs: { alt: '' } });
+  el('div', { parent: link, attrs: { role: 'img', 'aria-label': '3 minutes, 46 seconds' } });
+  page.fire('click', link);
+  assert.deepEqual(names(page), ['']);
+});
+
+test('a blank click waits for a late change, and holds up nothing meanwhile', () => {
+  const page = loadPage();
+  let observed;
+  page.context.MutationObserver = class {
+    constructor(changed) {
+      observed = changed;
+    }
+    observe() {}
+    takeRecords() {
+      return [];
+    }
+    disconnect() {}
+  };
+  const body = el('body');
+  page.context.document.body = body;
+  page.fire('click', body);
+  assert.deepEqual(page.sent, []);
+  // A render after a request.
+  observed();
+  assert.equal(page.sent.length, 1);
+});
+
+/** The name of a button that says `text`, on a page where a field made with `options` holds `value`. */
+function said(value, text, { attrs = { type: 'text' } } = {}) {
+  const { page, fields } = typedPage('');
+  fields.splice(0, 1, el(attrs.type === 'textarea' ? 'textarea' : 'input', { attrs, props: { value } }));
+  page.inject();
+  return clicked(page, () => el('button', { text })).split('|')[0];
+}
+
+test('a value its own input step shows is not looked for: names that hold it are kept', () => {
+  for (const [value, text] of [
+    ['headphones', 'Sony WH-1000XM5 Wireless Headphones'],
+    ['boat', 'boAt Airdopes 141'],
+    ['the launch date moved to friday', 'the launch date moved to friday'],
+    ['violet harbor', 'Open violet-harbor'],
+  ]) {
+    assert.equal(said(value, text), text);
+    assert.equal(said(value, text, { attrs: { type: 'search', name: 'q' } }), text);
+  }
+});
+
+test('a name, an email address, a phone number and bare digits are shown in their input step, so kept', () => {
+  for (const [attrs, value, text] of [
+    [{ type: 'text', autocomplete: 'name' }, 'Priya Sharma', 'Hi, Priya Sharma'],
+    [{ type: 'email' }, 'priya.s@example.com', 'Account of priya.s@example.com'],
+    [{ type: 'tel' }, '98765 43210', 'Call 98765 43210'],
+    [{ type: 'text' }, '234123412346', 'Order 234123412346'],
+    [{ type: 'text' }, 'ABCDE1234F', 'Flat ABCDE1234F'],
+  ]) {
+    assert.equal(said(value, text, { attrs }), text);
+  }
+});
+
+test('what the host masks in any field is looked for, the masked part only', () => {
+  const textarea = { type: 'textarea' };
+  for (const [value, secret] of [
+    ['4111 1111 1111 1111', '4111111111111111'],
+    ['my card 4111 1111 1111 1111 thanks', 'Card ending 1111'],
+    ['use ghp_abcdefghijklmnopqrstuvwxyz012345 today', 'ghp_abcdefghij'],
+    ['password: hunter2secret', 'Copy hunter2secret'],
+    ['the password is hunter2secret', 'hunter2secret'],
+    ['otp is 482913', 'Code 482913'],
+    ['aadhaar 2341 2341 2346', '2341 2341 2346'],
+    ['PAN ABCDE1234F', 'ABCDE1234F'],
+    ['Bearer abcdefgh12345678', 'abcdefgh12345678'],
+  ]) {
+    assert.equal(said(value, secret, { attrs: textarea }), '', value);
+  }
+  assert.equal(said('use ghp_abcdefghijklmnopqrstuvwxyz012345 today', 'Today', { attrs: textarea }), 'Today');
+  assert.equal(said('password: hunter2secret', 'Password help', { attrs: textarea }), 'Password help');
+});
+
+test("a sign-in form's own words are not the password that holds them", () => {
+  const password = { type: 'password' };
+  for (const [value, text] of [
+    ['Passw0rd!x9', 'Forgot password?'],
+    ['Passw0rd!x9', 'Show password'],
+    ['mylogin2024', 'Log in'],
+    ['password', 'Show password'],
+    ['sunshine@123', 'Sunday offers'],
+    ['google-fan-77', 'Continue with Google'],
+  ]) {
+    assert.equal(said(value, text, { attrs: password }), text, `${value} ${text}`);
+  }
+  assert.equal(said('password123', 'Copy password123', { attrs: password }), '');
+  assert.equal(said('correct horse battery', 'correct hor…', { attrs: password }), '');
+  assert.equal(said('violet harbor', 'harbor', { attrs: password }), '');
+  assert.equal(said('mylogin2024', 'Year 2024', { attrs: password }), '');
+});
+
+test('a field that leaves the page is let go of, and what it held still counts', () => {
+  const { page, fields } = typedPage('');
+  const field = el('input', { attrs: { type: 'password' }, props: { value: 'violet harbor' } });
+  fields.splice(0, 1, field);
+  page.inject();
+  field.isConnected = false;
+  fields.splice(0, 1);
+  assert.equal(clicked(page, () => el('button', { text: 'violet harbor' })), '|');
+  assert.equal(clicked(page, () => el('button', { text: 'violet harbor' })), '|');
+});
+
+test('hidden values are handed to the worker as the page goes, and taken from it on the next', async () => {
+  const { page } = typedPage('violet harbor', { type: 'password' });
+  page.window.dispatch('pagehide', { isTrusted: true });
+  const carried = page.sent.find((message) => message.stepcast === 'typed');
+  assert.deepEqual(JSON.parse(JSON.stringify(carried.values)), ['violet harbor']);
+  const next = loadPage({ performance: { timeOrigin: 1, getEntriesByType: () => [] } });
+  next.runtime.reply = { recording: true, typed: carried.values };
+  await tick();
+  assert.equal(clicked(next, () => el('button', { text: 'Continue as violet harbor' })), '|');
+});
+
+test('a password, a one-time code and a card field are secret fields', () => {
+  for (const attrs of [{ type: 'text', autocomplete: 'one-time-code' }, { type: 'text', autocomplete: 'cc-number' }, { type: 'text', name: 'otp' }]) {
+    const { page, fields } = typedPage('');
+    fields.splice(0, 1, el('input', { attrs, props: { value: '918273' } }));
+    page.inject();
+    assert.equal(clicked(page, () => el('button', { text: 'Ends 273' })), '|', JSON.stringify(attrs));
+  }
+});
+
+test('what a field held before it was cut back or replaced still counts', () => {
+  const { page, field } = typedPage('', { type: 'password' });
+  for (const value of ['violet', 'violet harbor', 'violet', 'x']) {
+    field.value = value;
+    page.fire('input', field);
+  }
+  assert.equal(clicked(page, () => el('button', { text: 'Send violet harbor' })), '|');
 });
